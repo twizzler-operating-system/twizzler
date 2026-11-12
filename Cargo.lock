@@ -3039,6 +3039,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "gatebench"
+version = "0.1.0"
+dependencies = [
+ "monitor-api",
+ "secgate",
+ "twizzler",
+ "twizzler-abi",
+ "twizzler-rt-abi",
+ "twizzler-runtime",
+]
+
+[[package]]
+name = "gatebench-srv"
+version = "0.1.0"
+dependencies = [
+ "secgate",
+ "twizzler-abi",
+ "twizzler-rt-abi",
+ "twizzler-runtime",
+]
+
+[[package]]
 name = "gcd"
 version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
