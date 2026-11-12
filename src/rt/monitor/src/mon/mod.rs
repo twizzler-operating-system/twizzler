@@ -558,10 +558,40 @@ impl Monitor {
         // This does not save the thread: it dies here either way, holding whatever monitor lock it
         // took before faulting. Not faulting is the fix, and it belongs where the unmap happens --
         // see `CompartmentMgr::process_cleanup_queue`.
-        self.comp_mgr
-            .write(reentrant_key()?)
-            .get_mut(frame.prior_ctx)?
-            .upcall_handle(frame, info)
+        let key = reentrant_key()?;
+        let threads = {
+            let (ref tmgr, ref cmgr, _, _, _) =
+                *crate::lockdiag::watched_lock_all(&self.locks, key);
+            let rc = cmgr.get(frame.prior_ctx)?;
+            if let Some(flags) = rc.upcall_handle(frame, info) {
+                return Ok(Some(flags));
+            }
+            // A fault is the program's whichever compartment's code it hit: a thread in a gate
+            // call still ends the compartment it was spawned for. Only a thread at home can take
+            // it back, since its runtime is not mapped anywhere else.
+            let home = tmgr
+                .get(info.thread_id)
+                .map(|t| t.instance)
+                .unwrap_or(frame.prior_ctx);
+            let home_rc = cmgr.get(home)?;
+            if home == frame.prior_ctx && home_rc.offer_fault(frame, info) {
+                return Ok(Some(ResumeFlags::empty()));
+            }
+            // The compartment whose code faulted may be left holding locks the dying thread took;
+            // it is marked dead too, as it always was.
+            rc.fault_exit(info);
+            home_rc.fault_exit(info);
+            home_rc.thread_ids_including(&tmgr.threads_of(home))
+        };
+        // The same teardown as a main-thread exit: the main thread's death, reaped by the
+        // cleaner, runs `main_thread_exited`. Each exit lands once its thread is back home.
+        for thread in threads {
+            if thread != info.thread_id {
+                let _ =
+                    sys_thread_change_state(thread, twizzler_abi::thread::ExecutionState::Exited);
+            }
+        }
+        Ok(None)
     }
 
     /// Perform a compartment control action on the calling compartment.

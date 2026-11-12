@@ -135,6 +135,27 @@ impl UpcallInfo {
             UpcallInfo::Mailbox(_) => 4,
         }
     }
+
+    /// The POSIX signal number this upcall is reported as.
+    pub fn signal(&self) -> u64 {
+        const SIGILL: u64 = 4;
+        const SIGTRAP: u64 = 5;
+        const SIGBUS: u64 = 7;
+        const SIGFPE: u64 = 8;
+        const SIGSEGV: u64 = 11;
+        match self {
+            UpcallInfo::Mailbox(sig) => *sig,
+            #[cfg(target_arch = "x86_64")]
+            UpcallInfo::Exception(e) => match e.code {
+                0 | 16 | 19 => SIGFPE,
+                1 | 3 => SIGTRAP,
+                6 => SIGILL,
+                17 => SIGBUS,
+                _ => SIGSEGV,
+            },
+            _ => SIGSEGV,
+        }
+    }
 }
 
 /// A collection of data about this upcall, and the [UpcallInfo] for this

@@ -31,6 +31,46 @@ static void *pthread_exit_from_thread(void *arg) {
     pthread_exit(NULL);
 }
 
+static int *volatile null_ptr;
+
+static void fault_ud2(void) { __builtin_trap(); }
+static void fault_null(void) { *null_ptr = 1; }
+
+static void *fault_thread(void *arg) {
+    ((void (*)(void))arg)();
+    return NULL;
+}
+
+static void *sleeper(void *arg) {
+    for (;;)
+        sleep(10);
+}
+
+static pthread_mutex_t held = PTHREAD_MUTEX_INITIALIZER;
+static int full_pipe[2];
+
+static void *lock_holder(void *arg) {
+    pthread_mutex_lock(&held);
+    flockfile(stdout);
+    for (;;)
+        sleep(10);
+}
+
+static void *blocked_writer(void *arg) {
+    static char buf[4096];
+    for (;;)
+        write(full_pipe[1], buf, sizeof buf);
+}
+
+// A worker faults while main sleeps; main must never wake.
+static int fault_in_thread(void (*fault)(void)) {
+    pthread_t t;
+    pthread_create(&t, NULL, fault_thread, (void *)fault);
+    sleep(5);
+    mark("main-woke");
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "return";
     atexit(on_atexit1);
@@ -62,6 +102,26 @@ int main(int argc, char **argv) {
         sleep(2);
         mark("main-woke");
         return finish ? 4 : 5;
+    }
+    if (!strcmp(mode, "thread-ud2"))
+        return fault_in_thread(fault_ud2);
+    if (!strcmp(mode, "thread-null"))
+        return fault_in_thread(fault_null);
+    if (!strcmp(mode, "main-ud2")) {
+        pthread_t t1, t2;
+        pthread_create(&t1, NULL, sleeper, NULL);
+        pthread_create(&t2, NULL, sleeper, NULL);
+        usleep(100000);
+        fault_ud2();
+        return 0;
+    }
+    if (!strcmp(mode, "thread-ud2-locked")) {
+        pthread_t t1, t2;
+        pipe(full_pipe);
+        pthread_create(&t1, NULL, lock_holder, NULL);
+        pthread_create(&t2, NULL, blocked_writer, NULL);
+        sleep(1);
+        return fault_in_thread(fault_ud2);
     }
     if (!strcmp(mode, "pathconf")) {
         _exit(pathconf("/", _PC_PATH_MAX) > 0 && pathconf("/", _PC_NAME_MAX) > 0 ? 0 : 1);

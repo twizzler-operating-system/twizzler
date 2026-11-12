@@ -17,11 +17,13 @@ use monitor_api::{
 use secgate::util::SimpleBuffer;
 use talc::{ErrOnOom, Talc};
 use twizzler_abi::{
+    object::{MAX_SIZE, NULLPAGE_SIZE},
     syscall::{
-        sys_thread_send_message, DeleteFlags, ObjectControlCmd, ThreadSync, ThreadSyncFlags,
-        ThreadSyncOp, ThreadSyncReference, ThreadSyncSleep, ThreadSyncWake,
+        sys_thread_get_upcall, sys_thread_send_message, sys_thread_set_upcall, DeleteFlags,
+        ObjectControlCmd, ThreadSync, ThreadSyncFlags, ThreadSyncOp, ThreadSyncReference,
+        ThreadSyncSleep, ThreadSyncWake,
     },
-    upcall::{ResumeFlags, UpcallData, UpcallFrame},
+    upcall::{ResumeFlags, UpcallData, UpcallFrame, UpcallInfo, UpcallMode},
     write_note,
 };
 use twizzler_rt_abi::{
@@ -50,14 +52,12 @@ pub const COMP_DESTRUCTED: u64 = CompartmentFlags::DESTRUCTED.bits();
 /// Compartment thread has exited.
 pub const COMP_EXITED: u64 = CompartmentFlags::EXITED.bits();
 
-/// Exit code reported for a compartment killed by an unhandled supervisor exception.
-///
-/// 128 + SIGSEGV, the convention libstd's Twizzler `ExitStatus::signal` already decodes (it
-/// returns `code - 128` for anything above 128). One value covers every fault variant on purpose:
-/// which kind it was is printed in full on the line right above the store, so encoding it here
-/// buys nothing the log lacks, while guessing a per-variant signal number would put a specific
-/// and possibly wrong claim into `status.signal()`.
-pub const COMP_FAULT_EXIT_CODE: u64 = 128 + 11;
+/// Exit code reported for a compartment killed by an unhandled supervisor exception: 128 + the
+/// signal the fault maps to ([`UpcallInfo::signal`]), the convention libstd's Twizzler
+/// `ExitStatus::signal` decodes and the one the runtime uses for the faults it ends itself.
+pub fn fault_exit_code(info: &UpcallInfo) -> u64 {
+    128 + info.signal()
+}
 
 /// Valid bit for [`RunComp::exit_code`]; the low 32 bits hold the requested code.
 const EXIT_CODE_SET: u64 = 1 << 32;
@@ -722,65 +722,91 @@ impl RunComp {
         &self.main
     }
 
-    pub fn upcall_handle(
-        &self,
-        frame: &mut UpcallFrame,
-        info: &UpcallData,
-    ) -> Result<Option<ResumeFlags>, TwzError> {
-        let flags = if self.is_debugging {
+    /// Suspend the faulting thread if this compartment is being debugged; otherwise log the fault
+    /// and return None.
+    pub fn upcall_handle(&self, frame: &UpcallFrame, info: &UpcallData) -> Option<ResumeFlags> {
+        if self.is_debugging {
             tracing::info!("got monitor upcall {:?} {:?}", frame, info);
-            Some(ResumeFlags::SUSPEND)
-        } else {
-            tracing::warn!(
-                "supervisor exception in {}, thread {}: {:?}",
-                self.name,
-                info.thread_id,
-                info.info
-            );
-            // The kernel already prints the faulting rip and an unwound frame list, but every
-            // address in it is a bare virtual address, which says nothing without knowing what is
-            // mapped where. Dump this compartment's object map so those addresses can be
-            // attributed to an object (and thence a library, via the libname map) after the fact.
-            // This is the last thing that runs before the compartment is marked dead, so it is the
-            // only chance to record it.
-            tracing::warn!(
-                "  fault ip {:#x} sp {:#x} bp {:#x}",
-                frame.ip(),
-                frame.sp(),
-                frame.bp()
-            );
-            // Best effort, and never fatal: this runs on the fault path, possibly on the very
-            // thread holding the lock, and the `set_flag` below must run either way or anyone in
-            // `compartment_wait` blocks forever.
-            match self.mapped_objects.try_lock() {
-                Ok(mapped) => {
-                    for (info, handle) in mapped.iter() {
-                        let addrs = handle.addrs();
-                        tracing::warn!(
-                            "  mapped {} {:?} start {:#x} meta {:#x}",
-                            info.id,
-                            info.flags,
-                            addrs.start,
-                            addrs.meta
-                        );
-                    }
+            return Some(ResumeFlags::SUSPEND);
+        }
+        tracing::warn!(
+            "supervisor exception in {}, thread {}: {:?}",
+            self.name,
+            info.thread_id,
+            info.info
+        );
+        // The kernel already prints the faulting rip and an unwound frame list, but every
+        // address in it is a bare virtual address, which says nothing without knowing what is
+        // mapped where. Dump this compartment's object map so those addresses can be
+        // attributed to an object (and thence a library, via the libname map) after the fact.
+        tracing::warn!(
+            "  fault ip {:#x} sp {:#x} bp {:#x}",
+            frame.ip(),
+            frame.sp(),
+            frame.bp()
+        );
+        // Best effort, and never fatal: this runs on the fault path, possibly on the very
+        // thread holding the lock.
+        match self.mapped_objects.try_lock() {
+            Ok(mapped) => {
+                for (info, handle) in mapped.iter() {
+                    let addrs = handle.addrs();
+                    tracing::warn!(
+                        "  mapped {} {:?} start {:#x} meta {:#x}",
+                        info.id,
+                        info.flags,
+                        addrs.start,
+                        addrs.meta
+                    );
                 }
-                Err(_) => tracing::warn!("  (mapped-object list unavailable: lock held)"),
             }
-            // Record the death *before* publishing it: `set_flag(COMP_EXITED)` is what unblocks
-            // `compartment_wait`, and a waiter that reads the exit code between the flag and the
-            // code would see the main thread's untouched zero -- the very success this is here to
-            // stop being reported.
-            self.fault_code
-                .store(COMP_FAULT_EXIT_CODE, Ordering::SeqCst);
-            // The faulting thread is about to exit without ever reaching the normal exit paths, so
-            // nothing else would mark this compartment dead. Without this, anyone in
-            // `compartment_wait` (init, and the test runner behind it) blocks forever and the
-            // fault surfaces as an orphaned-thread hang instead of a failed compartment.
-            self.set_flag(COMP_EXITED);
-            None
+            Err(_) => tracing::warn!("  (mapped-object list unavailable: lock held)"),
+        }
+        None
+    }
+
+    /// Mark this compartment dead of an unhandled fault.
+    pub fn fault_exit(&self, info: &UpcallData) {
+        // Record the death *before* publishing it: `set_flag(COMP_EXITED)` is what unblocks
+        // `compartment_wait`, and a waiter that reads the exit code between the flag and the
+        // code would see the main thread's untouched zero.
+        let _ = self.fault_code.compare_exchange(
+            0,
+            fault_exit_code(&info.info),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        self.set_flag(COMP_EXITED);
+    }
+
+    /// Hand a fault back to the faulting thread, which is running this compartment's code, by
+    /// switching that kind of upcall to the thread's own entry: the fault recurs on resume and the
+    /// kernel delivers it there. The runtime switches it back before anything else, then runs
+    /// the program's handler or ends the program. Declined unless the runtime has published an
+    /// entry, the compartment is up and not exiting, and the stack has room for the kernel's frame
+    /// (it wants 1 MiB left, and when it refuses it drops the upcall, so the refault would spin).
+    pub fn offer_fault(&self, frame: &UpcallFrame, info: &UpcallData) -> bool {
+        // Safety: the config is mapped for the life of the compartment; this is an atomic load.
+        let entry = unsafe { &*self.comp_config_ptr() }
+            .fault_entry
+            .load(Ordering::SeqCst);
+        let sp = frame.sp();
+        if entry == 0
+            || matches!(info.info, UpcallInfo::Mailbox(_))
+            || !self.has_flag(COMP_READY)
+            || self.has_flag(COMP_EXITED)
+            || sp < sp / MAX_SIZE * MAX_SIZE + NULLPAGE_SIZE + (1 << 20) + (64 << 10)
+        {
+            return false;
+        }
+        let Ok(mut target) = sys_thread_get_upcall() else {
+            return false;
         };
-        Ok(flags)
+        if target.self_address == 0 {
+            target.self_address = entry;
+        }
+        target.options[info.info.number()].mode = UpcallMode::CallSelf;
+        sys_thread_set_upcall(target).is_ok()
     }
 
     pub(crate) fn inc_use_count(&mut self) {

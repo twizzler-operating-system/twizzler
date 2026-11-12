@@ -13,7 +13,7 @@ use std::{
     marker::{PhantomData, Tuple},
     ptr::NonNull,
     sync::{
-        atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         OnceLock,
     },
 };
@@ -291,6 +291,9 @@ pub struct SharedCompConfig {
     /// `set_config_controller`): a whole-struct `write_config` after the compartment starts would
     /// copy and rewrite the table non-atomically and lose concurrent publishes.
     pub handle_table: CachedHandleTable,
+    /// Where the runtime takes the faults the monitor hands back to it, published by the runtime;
+    /// 0 until then, and the monitor ends the compartment on a fault itself.
+    pub fault_entry: AtomicUsize,
 }
 
 /// State of one [CachedSlot]. The only transitions are EMPTY -> CACHED (publish, by the runtime),
@@ -573,6 +576,7 @@ impl SharedCompConfig {
             posted_signals: AtomicU64::new(0),
             loader_config,
             handle_table: CachedHandleTable::new(),
+            fault_entry: AtomicUsize::new(0),
         }
     }
 

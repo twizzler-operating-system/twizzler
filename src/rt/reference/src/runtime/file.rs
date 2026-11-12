@@ -760,6 +760,18 @@ impl ReferenceRuntime {
         }
     }
 
+    /// [`Self::close_fds`] for a program ending abnormally: never waits for the table, and frees
+    /// nothing, since the allocator may be held by a thread that will not run again.
+    pub(crate) fn release_fds(&self) {
+        let Ok(mut slots) = get_fd_slots().try_write() else {
+            return;
+        };
+        for fd in slots.slots.iter_mut().filter_map(Option::take) {
+            let _ = fd.file.close();
+            std::mem::forget(fd);
+        }
+    }
+
     pub(crate) fn init_fds(&self) {
         let loader_config = &get_comp_config().loader_config;
 

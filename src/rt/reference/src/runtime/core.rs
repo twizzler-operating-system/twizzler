@@ -2,10 +2,11 @@
 
 use core::mem::MaybeUninit;
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     ffi::{c_char, c_void, CStr, CString},
     path::Path,
-    sync::{Mutex, OnceLock},
+    sync::{atomic::Ordering, Mutex, OnceLock},
 };
 
 use dynlink::context::runtime::RuntimeInitInfo;
@@ -119,6 +120,24 @@ impl ReferenceRuntime {
         }
     }
 
+    /// End the whole program from any thread without running exit handlers: a fatal signal's
+    /// default action. Releases the descriptors best-effort, since this can run with any lock
+    /// held, and a fault on the way only skips that part.
+    pub fn die(&self, code: i32) -> ! {
+        #[thread_local]
+        static DYING: Cell<bool> = Cell::new(false);
+        if self.state().contains(RuntimeState::READY)
+            && !self.state().contains(RuntimeState::IS_MONITOR)
+        {
+            if !DYING.replace(true) {
+                self.release_fds();
+            }
+            let _ =
+                monitor_api::monitor_rt_comp_ctrl(monitor_api::MonitorCompControlCmd::Exit(code));
+        }
+        twizzler_abi::syscall::sys_thread_exit(code as u64);
+    }
+
     /// Exit only the calling thread (`twz_rt_thread_exit`): the trampolines' path for a thread
     /// whose entry function returned. Never ends the process; process exit is [`Self::exit`].
     pub fn thread_exit(&self, code: i32) -> ! {
@@ -133,7 +152,7 @@ impl ReferenceRuntime {
 
     pub fn abort(&self) -> ! {
         if self.state().contains(RuntimeState::READY) {
-            preinit_abort();
+            self.die(128 + libc::SIGABRT);
         } else {
             preinit_println!("runtime abort before runtime ready");
             preinit_abort();
@@ -430,6 +449,10 @@ impl ReferenceRuntime {
             };
             self.init_ctors(ctor_slice);
         }
+        monitor_api::get_comp_config().fault_entry.store(
+            crate::arch::twz_rt_upcall_entry_c as *const () as usize,
+            Ordering::SeqCst,
+        );
     }
 
     fn init_ctors(&self, ctor_array: &[CtorSet]) {

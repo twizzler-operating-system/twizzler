@@ -1,8 +1,19 @@
 use std::{ffi::c_void, sync::OnceLock};
 
-use twizzler_abi::upcall::{UpcallData, UpcallFrame, UpcallHandlerFlags};
+use twizzler_abi::{
+    syscall::{sys_thread_get_upcall, sys_thread_set_upcall},
+    upcall::{UpcallData, UpcallFrame, UpcallHandlerFlags, UpcallInfo, UpcallMode},
+};
+
+use crate::{runtime::RuntimeState, OUR_RUNTIME};
 
 pub(crate) fn upcall_rust_entry(frame: &mut UpcallFrame, info: &UpcallData) {
+    if !matches!(info.info, UpcallInfo::Mailbox(_))
+        && !info.flags.contains(UpcallHandlerFlags::SWITCHED_CONTEXT)
+        && !OUR_RUNTIME.state().contains(RuntimeState::IS_MONITOR)
+    {
+        return take_fault(frame, info);
+    }
     let imp = UPCALL_IMPL.get();
     if let Some(Some(imp)) = imp {
         unsafe {
@@ -45,10 +56,27 @@ pub extern "C" fn __twz_rt_default_signal_action(sig: i32) {
         | libc::SIGURG => {}
         libc::SIGINT => {
             twizzler_abi::klog_println!("interrupted");
-            twizzler_abi::syscall::sys_thread_exit(128 + sig as u64);
+            OUR_RUNTIME.die(128 + sig);
         }
-        _ => twizzler_abi::syscall::sys_thread_exit(128 + sig as u64),
+        _ => OUR_RUNTIME.die(128 + sig),
     }
+}
+
+/// A fault the monitor handed back (`RunComp::offer_fault`): the default action, ending the
+/// program with 128 + its signal.
+fn take_fault(_frame: &mut UpcallFrame, info: &UpcallData) {
+    let code = 128 + info.info.signal() as i32;
+    // Back to the monitor before anything else, so whatever faults from here on ends the program
+    // there.
+    let restored = sys_thread_get_upcall().is_ok_and(|mut target| {
+        target.options[info.info.number()].mode = UpcallMode::CallSuper;
+        sys_thread_set_upcall(target).is_ok()
+    });
+    if !restored {
+        let _ = monitor_api::monitor_rt_comp_ctrl(monitor_api::MonitorCompControlCmd::Exit(code));
+        twizzler_abi::syscall::sys_thread_exit(code as u64);
+    }
+    OUR_RUNTIME.die(code);
 }
 
 extern "C" {

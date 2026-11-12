@@ -387,6 +387,10 @@ impl ThreadMgr {
         self.id_stack.push(id);
     }
 
+    pub fn get(&self, id: ObjID) -> Option<&ManagedThread> {
+        self.all.get(&id)
+    }
+
     /// Every live thread spawned for `instance`.
     pub fn threads_of(&self, instance: ObjID) -> Vec<ObjID> {
         self.all
