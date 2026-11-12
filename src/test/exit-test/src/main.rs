@@ -260,6 +260,39 @@ const CASES: &[Case] = &[
         code: Some(SIGILL),
         out: &["main"],
     },
+    Case {
+        prog: "exit-test-c",
+        mode: "handler-exit",
+        code: Some(42),
+        out: &["main", "handler"],
+    },
+    Case {
+        prog: "exit-test-c",
+        mode: "handler-return",
+        code: Some(SIGSEGV),
+        out: &["main", "handler"],
+    },
+    Case {
+        prog: "exit-test-c",
+        mode: "handler-longjmp",
+        code: Some(7),
+        out: &["main", "recovered", "recovered", "recovered"],
+    },
+    // No alternate stack: the handler cannot run on the overflowed one.
+    Case {
+        prog: "exit-test-c",
+        mode: "handler-overflow",
+        code: Some(SIGSEGV),
+        out: &["main"],
+    },
+    // The signal mask is per process, so a second thread faulting while the first is in its
+    // handler finds SIGSEGV blocked, and that ends the program.
+    Case {
+        prog: "exit-test-c",
+        mode: "handler-concurrent",
+        code: Some(SIGSEGV),
+        out: &["main", "handler"],
+    },
 ];
 
 /// A program ended by a fault exits with 128 + the signal the fault maps to.

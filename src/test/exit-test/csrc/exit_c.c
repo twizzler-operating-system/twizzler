@@ -1,4 +1,6 @@
 #include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,6 +73,42 @@ static int fault_in_thread(void (*fault)(void)) {
     return 0;
 }
 
+static void install(int sig, void (*handler)(int)) {
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = handler;
+    sigaction(sig, &sa, NULL);
+}
+
+static void on_fault_exit(int sig) {
+    mark("handler");
+    _exit(42);
+}
+
+static void on_fault_return(int sig) { mark("handler"); }
+
+static void on_fault_linger(int sig) {
+    mark("handler");
+    sleep(2);
+    _exit(42);
+}
+
+static sigjmp_buf recover;
+
+static void on_fault_jump(int sig) { siglongjmp(recover, 1); }
+
+static int recurse(int n) {
+    volatile char frame[1024];
+    frame[0] = (char)n;
+    return recurse(n + 1) + frame[0];
+}
+
+static void *late_fault_thread(void *arg) {
+    usleep(500000);
+    fault_null();
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "return";
     atexit(on_atexit1);
@@ -122,6 +160,35 @@ int main(int argc, char **argv) {
         pthread_create(&t2, NULL, blocked_writer, NULL);
         sleep(1);
         return fault_in_thread(fault_ud2);
+    }
+    if (!strcmp(mode, "handler-exit")) {
+        install(SIGILL, on_fault_exit);
+        return fault_in_thread(fault_ud2);
+    }
+    if (!strcmp(mode, "handler-return")) {
+        install(SIGSEGV, on_fault_return);
+        fault_null();
+        return 0;
+    }
+    if (!strcmp(mode, "handler-longjmp")) {
+        install(SIGSEGV, on_fault_jump);
+        for (int i = 0; i < 3; i++) {
+            if (!sigsetjmp(recover, 1))
+                fault_null();
+            else
+                mark("recovered");
+        }
+        _exit(7);
+    }
+    if (!strcmp(mode, "handler-overflow")) {
+        install(SIGSEGV, on_fault_return);
+        return recurse(0);
+    }
+    if (!strcmp(mode, "handler-concurrent")) {
+        pthread_t t;
+        install(SIGSEGV, on_fault_linger);
+        pthread_create(&t, NULL, late_fault_thread, NULL);
+        return fault_in_thread(fault_null);
     }
     if (!strcmp(mode, "pathconf")) {
         _exit(pathconf("/", _PC_PATH_MAX) > 0 && pathconf("/", _PC_NAME_MAX) > 0 ? 0 : 1);
