@@ -1,0 +1,22 @@
+[package]
+name = "reclaim-test"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "reclaim-test"
+path = "src/main.rs"
+test = false
+
+[[bin]]
+name = "reclaim-child"
+test = false
+
+[dependencies]
+monitor-api = { workspace = true }
+twizzler-abi = { path = "../../lib/twizzler-abi" }
+twizzler-rt-abi = { path = "../../abi/rt-abi" }
+twizzler-runtime = { workspace = true }
+
+[package.metadata]
+twizzler-build = "test"

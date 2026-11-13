@@ -7617,6 +7617,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "reclaim-test"
+version = "0.1.0"
+dependencies = [
+ "monitor-api",
+ "twizzler-abi",
+ "twizzler-rt-abi",
+ "twizzler-runtime",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -114,6 +114,7 @@ members = [
     "src/test/pipestat",
     "src/test/exit-test",
     "src/test/heap-test",
+    "src/test/reclaim-test",
 ]
 
 exclude = [
@@ -143,6 +144,7 @@ test-programs = [
     { crate = "logboi-test" },
     { crate = "exit-test" },
     { crate = "heap-test" },
+    { crate = "reclaim-test", args = ["--srv", "-n", "4", "--mib", "1024", "--margin", "512"] },
 ]
 # Plain files copied onto the data disk, as `{ from = <repo-relative>, to = <path in the image> }`.
 # The initrd holds only built artifacts and is read whole at boot; the disk is demand-paged, so
