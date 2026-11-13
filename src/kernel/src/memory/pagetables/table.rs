@@ -981,7 +981,10 @@ impl Table {
             }
             let mut entry = self[idx];
             let mut is_huge = entry.is_huge() && Self::can_map_at_level(level);
-            if cursor.remaining() < Self::level_to_page_size(level) && is_huge {
+            // Split unless the range covers the whole entry: one starting mid-entry would
+            // otherwise zero the bytes ahead of it too.
+            let size = Self::level_to_page_size(level);
+            if is_huge && (to_entry_end(cursor) < size || cursor.remaining() < size) {
                 self.split_huge(idx, level, consist, cursor.start(), fa)?;
                 // `split_huge` replaces this slot with an intermediate entry, so the copy taken
                 // above no longer describes it. Acting on the stale copy would drop the whole huge
