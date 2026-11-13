@@ -193,6 +193,7 @@ impl TestOptions {
             sysbench: false,
             kernel: false,
             data: None,
+            passthrough: None,
             repeat: false,
             autostart: self.autostart.clone(),
             kernel_arg,
