@@ -1495,17 +1495,29 @@ pub unsafe extern "C-unwind" fn __is_monitor() -> *mut c_void {
     OUR_RUNTIME.is_monitor().unwrap_or(core::ptr::null_mut())
 }
 
+extern "C" {
+    fn free(ptr: *mut c_void);
+}
+
+// `operator delete`, for libc's references. Exported, so a C++ program can bind its own deletes
+// here instead of to libc++abi's: it has to free like that one does.
 #[linkage = "weak"]
 #[no_mangle]
-pub unsafe extern "C-unwind" fn _ZdlPv() {}
+pub unsafe extern "C-unwind" fn _ZdlPv(ptr: *mut c_void) {
+    free(ptr)
+}
 
 #[linkage = "weak"]
 #[no_mangle]
-pub unsafe extern "C-unwind" fn _ZdlPvj() {}
+pub unsafe extern "C-unwind" fn _ZdlPvj(ptr: *mut c_void, _size: u32) {
+    free(ptr)
+}
 
 #[linkage = "weak"]
 #[no_mangle]
-pub unsafe extern "C-unwind" fn _ZdlPvm() {}
+pub unsafe extern "C-unwind" fn _ZdlPvm(ptr: *mut c_void, _size: usize) {
+    free(ptr)
+}
 
 #[linkage = "weak"]
 #[unsafe(no_mangle)]
