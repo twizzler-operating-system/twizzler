@@ -165,6 +165,15 @@ cargo start-qemu --profile debug
 ```
 
 
+To pass a host PCI device through to the guest, bind it to `vfio-pci` on the host and run
+
+```
+cargo start-qemu --passthrough gpu
+```
+
+which finds the single vfio-pci bound display-class device. To name a device, give its PCI address,
+e.g. `--passthrough 0a:00.0`. This adds `-device vfio-pci,host=<address>` to the QEMU command line, and
+requires an x86_64 guest running under KVM.
 
 When running from command line, if you don't have access to a screen, QEMU may require you add `-q=-nographic` to the command.
 

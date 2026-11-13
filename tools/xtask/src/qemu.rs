@@ -389,6 +389,18 @@ impl QemuCommand {
             self.cmd.args(["-device", "virtio-tablet-pci"]);
         }
 
+        if let Some(spec) = &options.passthrough {
+            if self.arch != Arch::X86_64 || !options.kvm.mode().resolve(self.arch) {
+                panic!("--passthrough requires an x86_64 guest running under KVM");
+            }
+            let addr = crate::passthrough::resolve(spec, Path::new("/sys"))
+                .unwrap_or_else(|e| panic!("--passthrough {spec}: {e}"));
+            println!("passing through PCI device {}", addr);
+            self.cmd
+                .arg("-device")
+                .arg(format!("vfio-pci,host={}", addr));
+        }
+
         // add additional options for qemu
         self.cmd.args(&options.qemu_options);
 

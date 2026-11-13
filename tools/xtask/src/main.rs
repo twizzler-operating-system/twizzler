@@ -4,6 +4,7 @@ mod build;
 mod disk;
 mod image;
 mod imagelock;
+mod passthrough;
 mod qemu;
 mod test;
 mod third_party;
@@ -350,6 +351,14 @@ struct QemuOptions {
         default_value_t = DEFAULT_QEMU_PORT
     )]
     ssh_port: u16,
+    #[clap(
+        long,
+        value_name = "gpu|ADDRESS",
+        help = "Pass a host PCI device bound to vfio-pci through to the guest. `gpu` picks the \
+                single vfio-pci bound display device; otherwise give a PCI address (bb:dd.f or \
+                dddd:bb:dd.f). Requires KVM."
+    )]
+    passthrough: Option<String>,
 }
 
 impl From<&QemuOptions> for ImageOptions {
