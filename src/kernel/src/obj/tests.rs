@@ -67,6 +67,27 @@ fn large_page_survives_a_write() {
     );
 }
 
+/// Zeroing a range that starts inside a large page must leave the part of the page before it.
+///
+/// The walk dropped the whole large entry whenever the range ran to its end, so a heap's decommit
+/// of a free 1 MiB-aligned span zeroed the live 1 MiB below it.
+#[twizzler_kernel_macros::kernel_test]
+fn zero_range_from_inside_a_large_page_keeps_its_head() {
+    let region = PHYS_LEVEL_LAYOUTS[1].size();
+    let Some(obj) = object_with_large_page(region) else {
+        return;
+    };
+    let head = region + PageNumber::PAGE_SIZE;
+    obj.write_at(&0xabu8, head).unwrap();
+
+    obj.zero_range(region + region / 2, region).unwrap();
+
+    let val: u8 = obj.read_at(head).unwrap();
+    assert_eq!(val, 0xab, "zeroing from mid-page cleared the page's head");
+    let val: u8 = obj.read_at(region + region / 2).unwrap();
+    assert_eq!(val, 0);
+}
+
 /// Pinning across a large page must report each 4 KiB page's own address.
 ///
 /// A large frame backs 512 offsets and reports the region base for all of them, so pinning used to
