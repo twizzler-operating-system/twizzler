@@ -12,6 +12,9 @@ test = false
 name = "heap-test-c"
 test = false
 
+[dependencies]
+twizzler-abi = { path = "../../lib/twizzler-abi" }
+
 [build-dependencies]
 cc = "1"
 
