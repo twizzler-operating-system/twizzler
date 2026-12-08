@@ -47,7 +47,7 @@ itertools = { workspace = true }
 
 [target.x86_64-unknown-none.dependencies]
 rdrand = { version = "0.8.3", default-features = false }
-uart_16550 = "0.4.0"
+uart_16550 = "0.10.0"
 x86 = "0.52.0"
 acpi = { version = "5.2.0", features = ["alloc"] }
 
