@@ -1,8 +1,9 @@
 use core::{
     cell::UnsafeCell,
-    fmt::Write,
     sync::atomic::{AtomicBool, Ordering},
 };
+
+use uart_16550::{backend::PioBackend, spec::registers::IER, BaudRate, Config, Uart16550};
 
 use crate::{
     interrupt::{Destination, TriggerMode},
@@ -10,126 +11,28 @@ use crate::{
     panic::is_panicing,
 };
 
-pub struct SerialPort {
-    port: u16,
-}
+type SerialPort = Uart16550<PioBackend>;
 
-bitflags::bitflags! {
-    /// Line status flags
-    struct LineStsFlags: u8 {
-        const INPUT_FULL = 1;
-        // 1 to 4 unknown
-        const OUTPUT_EMPTY = 1 << 5;
-        // 6 and 7 unknown
-    }
-}
+/// I/O port base of COM1, used for the kernel console.
+const COM1_PORT: u16 = 0x3f8;
+/// I/O port base of COM2, used for the debug console. QEMU only provides it
+/// when started with `--gdb`.
+const COM2_PORT: u16 = 0x2f8;
 
-impl SerialPort {
-    const INT_EN: u16 = 1;
-    const IID: u16 = 2;
-    const DATA: u16 = 0;
-    const FIFO_CTRL: u16 = 2;
-    const LINE_CTRL: u16 = 3;
-    const MODEM_CTRL: u16 = 4;
-    const LINE_STS: u16 = 5;
-    const MODEM_STS: u16 = 6;
-    const SCRATCH: u16 = 7;
-    /// Construct a new serial port.
-    /// # Safety
-    /// The supplied port must be a correct, functioning serial port on the system.
-    pub unsafe fn new(port: u16) -> Self {
-        Self { port }
-    }
-
-    /// Write register.
-    /// # Safety
-    /// Must be a valid register in the serial port register space.
-    pub unsafe fn write_reg(&self, reg: u16, val: u8) {
-        unsafe {
-            x86::io::outb(self.port + reg, val);
-        }
-    }
-
-    /// Read register.
-    /// # Safety
-    /// Must be a valid register in the serial port register space.
-    pub unsafe fn read_reg(&self, reg: u16) -> u8 {
-        unsafe { x86::io::inb(self.port + reg) }
-    }
-
-    pub fn init(&mut self) {
-        unsafe {
-            for i in 0..8 {
-                self.read_reg(i);
-            }
-            // Disable interrupts
-            self.write_reg(Self::INT_EN, 0x00);
-
-            // Enable DLAB
-            self.write_reg(Self::LINE_CTRL, 0x80);
-
-            // Set maximum speed to 115200 bps by configuring DLL and DLM
-            self.write_reg(Self::DATA, 0x01);
-            self.write_reg(Self::INT_EN, 0x00);
-
-            // Disable DLAB and set data word length to 8 bits
-            self.write_reg(Self::LINE_CTRL, 0x03);
-
-            // Enable FIFO, clear TX/RX queues and
-            // set interrupt watermark at 14 bytes
-            self.write_reg(Self::FIFO_CTRL, 0xC7);
-
-            // Mark data terminal ready, signal request to send
-            // and enable auxilliary output #2 (used as interrupt line for CPU)
-            self.write_reg(Self::MODEM_CTRL, 0x0F);
-
-            // Enable interrupts
-            self.write_reg(Self::INT_EN, 0x01);
-            for i in 0..8 {
-                self.read_reg(i);
-            }
-            self.write_reg(Self::MODEM_CTRL, 0x0F);
-        }
-    }
-
-    fn line_sts(&mut self) -> LineStsFlags {
-        unsafe { LineStsFlags::from_bits_truncate(self.read_reg(Self::LINE_STS)) }
-    }
-
-    pub fn send(&mut self, byte: u8) {
-        unsafe {
-            while !self.line_sts().contains(LineStsFlags::OUTPUT_EMPTY) {
-                core::hint::spin_loop();
-            }
-            self.write_reg(Self::DATA, byte);
-        }
-    }
-
-    pub fn receive(&mut self) -> u8 {
-        unsafe { self.read_reg(Self::DATA) }
-    }
-
-    pub fn has_pending(&mut self) -> bool {
-        let iid = unsafe { self.read_reg(Self::IID) };
-        iid & 1 != 0
-    }
-
-    pub fn read_modem_status(&mut self) -> u8 {
-        unsafe { self.read_reg(Self::MODEM_CTRL) }
-    }
-
-    pub fn read_iid(&mut self) -> u8 {
-        unsafe { self.read_reg(Self::IID) }
-    }
-}
-
-impl core::fmt::Write for SerialPort {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        for byte in s.bytes() {
-            self.send(byte);
-        }
-        Ok(())
-    }
+/// Initializes the serial port at `base`, or returns `None` if no device
+/// answers there.
+fn init_serial_port(base: u16) -> Option<SerialPort> {
+    // SAFETY: `base` is a standard PC COM port, and only this module accesses
+    // it.
+    let mut serial_port =
+        unsafe { Uart16550::new_port(base) }.expect("COM port base should be a valid port range");
+    let config = Config {
+        baud_rate: BaudRate::Baud115200,
+        interrupts: IER::DATA_READY,
+        ..Config::DEFAULT
+    };
+    serial_port.init(config).ok()?;
+    Some(serial_port)
 }
 
 struct SimpleLock<T> {
@@ -190,24 +93,20 @@ unsafe impl<T> Sync for SimpleLock<T> where T: Send {}
 unsafe impl<T> Send for SimpleGuard<'_, T> where T: Send {}
 unsafe impl<T> Sync for SimpleGuard<'_, T> where T: Send + Sync {}
 
-static SERIAL1: Once<SimpleLock<SerialPort>> = Once::new();
+static SERIAL1: Once<Option<SimpleLock<SerialPort>>> = Once::new();
 
-fn serial1() -> &'static SimpleLock<SerialPort> {
-    SERIAL1.call_once(|| {
-        let mut serial_port = unsafe { SerialPort::new(0x3f8) };
-        serial_port.init();
-        SimpleLock::new(serial_port)
-    })
+fn serial1() -> Option<&'static SimpleLock<SerialPort>> {
+    SERIAL1
+        .call_once(|| init_serial_port(COM1_PORT).map(SimpleLock::new))
+        .as_ref()
 }
 
-static SERIAL2: Once<SimpleLock<SerialPort>> = Once::new();
+static SERIAL2: Once<Option<SimpleLock<SerialPort>>> = Once::new();
 
-fn serial2() -> &'static SimpleLock<SerialPort> {
-    SERIAL2.call_once(|| {
-        let mut serial_port = unsafe { SerialPort::new(0x2f8) };
-        serial_port.init();
-        SimpleLock::new(serial_port)
-    })
+fn serial2() -> Option<&'static SimpleLock<SerialPort>> {
+    SERIAL2
+        .call_once(|| init_serial_port(COM2_PORT).map(SimpleLock::new))
+        .as_ref()
 }
 
 pub fn late_init() {
@@ -228,54 +127,28 @@ pub fn late_init() {
     interrupt_handler();
 }
 
-fn do_interrupt(serial: &mut SerialPort, mut buf: &mut [u8]) -> usize {
-    let status = serial.read_iid();
-    let mut count = 0;
-    match (status >> 1) & 7 {
-        0 => {
-            let _msr = serial.read_modem_status();
-            0
-        }
-        _ => loop {
-            let x = serial.receive();
-            buf[0] = x;
-            buf = &mut buf[1..];
-            count += 1;
-            if !serial.line_sts().contains(LineStsFlags::INPUT_FULL) || buf.len() == 0 {
-                break count;
-            }
-        },
+/// Forwards all received bytes of `serial` to the kernel input.
+fn handle_input(serial: Option<&SimpleLock<SerialPort>>, debug: bool) {
+    let Some(serial) = serial else {
+        return;
+    };
+    let mut buf = [0; 128];
+    // Received data is the only enabled interrupt source. Reading the data
+    // acknowledges it.
+    let count = serial.lock().receive_bytes(&mut buf);
+    for b in &buf[0..count] {
+        crate::log::push_input_byte(*b, debug);
     }
 }
 
 pub fn interrupt_handler() {
-    let mut serial = serial1().lock();
-    let mut buf = [0; 128];
-    let count = do_interrupt(&mut *serial, &mut buf);
-    drop(serial);
-    for b in &buf[0..count] {
-        crate::log::push_input_byte(*b, false);
-    }
-
-    let mut serial = serial2().lock();
-    let mut buf = [0; 128];
-    let count = do_interrupt(&mut *serial, &mut buf);
-    drop(serial);
-    for b in &buf[0..count] {
-        crate::log::push_input_byte(*b, true);
-    }
+    handle_input(serial1(), false);
+    handle_input(serial2(), true);
 }
 
 pub fn write(data: &[u8], _flags: crate::log::KernelConsoleWriteFlags, debug: bool) {
-    unsafe {
-        if debug {
-            let _ = serial2()
-                .lock()
-                .write_str(core::str::from_utf8_unchecked(data));
-        } else {
-            let _ = serial1()
-                .lock()
-                .write_str(core::str::from_utf8_unchecked(data));
-        }
+    let serial = if debug { serial2() } else { serial1() };
+    if let Some(serial) = serial {
+        serial.lock().send_bytes_exact(data);
     }
 }
