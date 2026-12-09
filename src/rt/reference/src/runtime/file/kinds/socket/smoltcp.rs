@@ -505,7 +505,6 @@ impl Drop for TcpStreamInner {
 struct UdpSocketInner {
     socket_handle: SocketHandle,
     port: u16,
-    is_ephemeral_port: bool,
     rx_shutdown: AtomicBool,
     connect_addr: Mutex<Option<IpEndpoint>>,
 }
@@ -778,7 +777,6 @@ impl UdpSocket {
             inner: Arc::new(UdpSocketInner {
                 socket_handle,
                 port,
-                is_ephemeral_port: true,
                 rx_shutdown: AtomicBool::new(false),
                 connect_addr: Mutex::new(None),
             }),
@@ -792,11 +790,9 @@ impl UdpSocket {
                 PacketBuffer::new(vec![PacketMetadata::EMPTY; 1024], vec![0; TX_BUF_SIZE]),
             )
         };
-        let mut ephem = false;
         for addr in addr.to_socket_addrs()? {
             let (addr, mut port) = (addr.ip(), addr.port());
-            ephem = port == 0;
-            if ephem {
+            if port == 0 {
                 port = ENGINE.get_ephemeral_port().ok_or(ErrorKind::ResourceBusy)?;
             } else {
                 port = ENGINE
@@ -817,9 +813,7 @@ impl UdpSocket {
             if bound {
                 break;
             }
-            if ephem {
-                ENGINE.return_port(port);
-            }
+            ENGINE.return_port(port);
         }
         // Not `is_specified()`: that requires an address, which a wildcard bind legitimately does
         // not have. The port is what has to be settled.
@@ -835,7 +829,6 @@ impl UdpSocket {
             inner: Arc::new(UdpSocketInner {
                 socket_handle,
                 port,
-                is_ephemeral_port: ephem,
                 rx_shutdown: AtomicBool::new(false),
                 connect_addr: Mutex::new(None),
             }),
@@ -876,12 +869,8 @@ impl UdpSocket {
 
 impl Drop for UdpSocketInner {
     fn drop(&mut self) {
-        ENGINE.track(
-            self.socket_handle,
-            self.port,
-            self.is_ephemeral_port,
-            SockKind::Udp,
-        );
+        ENGINE.track(self.socket_handle, self.port, true, SockKind::Udp);
+        ENGINE.wake();
     }
 }
 

@@ -1090,10 +1090,10 @@ impl Engine {
                                     SockKind::Tcp => {
                                         core.get_mutable_socket(item.0).state() == State::Closed
                                     }
-                                    // TODO: this causes some kind of stall.
-                                    SockKind::Udp => false, /* not core.get_mutable_udp_socket(item.
-                                                             * 0).
-                                                             * is_open(), */
+                                    // Nothing closes it; it is done once its datagrams are out.
+                                    SockKind::Udp => {
+                                        core.get_mutable_udp_socket(item.0).send_queue() == 0
+                                    }
                                 };
                             if is_closed {
                                 if !gone {
@@ -1504,8 +1504,10 @@ impl Engine {
         }
     }
 
-    pub fn track(&self, handle: SocketHandle, port: u16, is_ephem: bool, kind: SockKind) {
-        let port = if is_ephem { port } else { 0 };
+    /// Queue a dropped socket for release. `owns_port` says whether `port` goes back to net-srv
+    /// with it, which it does not for a stream that came from a listener.
+    pub fn track(&self, handle: SocketHandle, port: u16, owns_port: bool, kind: SockKind) {
+        let port = if owns_port { port } else { 0 };
         let mut core = self.core.lock().unwrap();
         let polls = core.polls;
         core.tracking.push((handle, port, kind, polls));

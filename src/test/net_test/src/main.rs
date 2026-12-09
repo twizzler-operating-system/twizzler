@@ -1211,3 +1211,19 @@ fn dropping_a_listener_resets_what_it_never_accepted() {
     drop(listener);
     expect_peer_ok(peer, "connect-idle against a dropped listener");
 }
+
+/// The same for a datagram socket.
+#[test]
+fn dropped_udp_socket_gives_its_port_back() {
+    setup();
+    let sock = UdpSocket::bind("0.0.0.0:7732").expect("bind");
+    assert!(
+        !peer_can_bind("10.0.2.133", 7732, "udp", 1),
+        "two processes bound one port"
+    );
+    drop(sock);
+    assert!(
+        peer_can_bind("10.0.2.134", 7732, "udp", 6),
+        "the port of a dropped socket stayed taken"
+    );
+}
