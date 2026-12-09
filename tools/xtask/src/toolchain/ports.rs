@@ -96,12 +96,19 @@ pub struct PortOptions {
 
 static BUILD: std::sync::OnceLock<(crate::Profile, Arch)> = std::sync::OnceLock::new();
 
+/// The profile `ports` was invoked with.
+pub fn profile() -> crate::Profile {
+    BUILD
+        .get()
+        .map_or(crate::Profile::Release, |(profile, _)| *profile)
+}
+
 /// Optimization and cpu-level flags for the profile and arch `ports` was invoked with, for recipes
 /// that set CFLAGS themselves (which also stops autoconf from adding its own `-g -O2`).
 pub fn opt_flags() -> String {
-    let opt = match BUILD.get() {
-        Some((crate::Profile::Release, _)) | None => "-O2",
-        Some(_) => "-O0 -g",
+    let opt = match profile() {
+        crate::Profile::Release => "-O2",
+        _ => "-O0 -g",
     };
     let march = BUILD.get().map_or("", |(_, arch)| arch.march_flag());
     format!("{} {}", opt, march)
