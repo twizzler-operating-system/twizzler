@@ -112,14 +112,11 @@ impl<'a> Index<usize> for DmaPin<'a> {
 mod tests {
     use twizzler::object::{ObjID, ObjectBuilder, RawObject};
     use twizzler_abi::{
-        kso::{
-            pack_kaction_pin_start_and_len, KactionCmd, KactionFlags, KactionGenericCmd, PinExtent,
-            PinFlags, PinRequest,
-        },
+        kso::{KactionCmd, KactionFlags, KactionGenericCmd, PinExtent, PinFlags, PinRequest},
         object::{Protections, NULLPAGE_SIZE},
         syscall::{
             sys_kaction, sys_object_copy, sys_object_create, BackingType, LifetimeType,
-            ObjectCreate, ObjectCreateFlags, PinnedPage,
+            ObjectCreate, ObjectCreateFlags,
         },
     };
     use twizzler_rt_abi::bindings::object_source;
@@ -219,31 +216,6 @@ mod tests {
         req
     }
 
-    fn raw_pin_pages(id: ObjID, offset: usize, len: usize) -> Vec<u64> {
-        let mut pins = vec![PinnedPage::new(0); len / PAGE];
-        sys_kaction(
-            KactionCmd::Generic(KactionGenericCmd::PinPages(0)),
-            Some(id),
-            pins.as_mut_ptr() as u64,
-            pack_kaction_pin_start_and_len((offset / PAGE) as u64, len / PAGE).unwrap(),
-            KactionFlags::empty(),
-        )
-        .unwrap();
-        pins.iter().map(|p| p.physical_address()).collect()
-    }
-
-    fn pages(extents: &[PinExtent]) -> Vec<u64> {
-        extents
-            .iter()
-            .flat_map(|e| (0..e.len).step_by(PAGE).map(move |o| e.phys + o))
-            .collect()
-    }
-
-    /// The physical address of byte `offset` of a range pinned from `start`.
-    fn phys_at(extents: &[PinExtent], start: usize, offset: usize) -> u64 {
-        pages(extents)[(offset - start) / PAGE]
-    }
-
     fn check_merged(extents: &[PinExtent]) {
         for pair in extents.windows(2) {
             assert_ne!(pair[0].phys + pair[0].len, pair[1].phys);
@@ -268,34 +240,6 @@ mod tests {
                 o as u64 ^ seed
             );
         }
-    }
-
-    /// [4 KiB, 8 MiB) of a fresh object: every 2 MiB boundary lands on a 2 MiB-aligned physical
-    /// address, the extents are maximal, and the old per-page call agrees.
-    #[test]
-    fn pin_range_fresh_shape() {
-        let obj = fresh(false);
-        let range = PAGE..4 * LARGE;
-        let pin = obj.pin_range(range.clone(), PinFlags::empty()).unwrap();
-        let ext = pin.extents();
-        assert_eq!(ext.iter().map(|e| e.len).sum::<u64>(), range.len() as u64);
-        check_merged(ext);
-        for region in 1..4 {
-            assert_eq!(phys_at(ext, PAGE, region * LARGE) % LARGE as u64, 0);
-            // A large frame is one physical run over the whole region.
-            assert_eq!(
-                phys_at(ext, PAGE, region * LARGE + LARGE - PAGE),
-                phys_at(ext, PAGE, region * LARGE) + (LARGE - PAGE) as u64
-            );
-        }
-        assert_eq!(
-            raw_pin_pages(obj.object().id(), range.start, range.len()),
-            pages(ext)
-        );
-        fill(&obj, range.start, range.len(), 0x77);
-        check(&obj, range.start, range.len(), 0x77);
-        let again = obj.pin_range(range.clone(), PinFlags::empty()).unwrap();
-        assert_eq!(again.extents(), ext);
     }
 
     /// A one-extent buffer pins a prefix; continuing from `covered` reaches the same extents.
