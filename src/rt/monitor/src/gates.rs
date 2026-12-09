@@ -250,31 +250,6 @@ pub fn monitor_rt_object_map(
 }
 
 #[secgate::entry(lib = "monitor-api")]
-pub fn monitor_rt_object_pair_map(
-    id: ObjID,
-    flags: twizzler_rt_abi::object::MapFlags,
-    id2: ObjID,
-    flags2: twizzler_rt_abi::object::MapFlags,
-) -> Result<(crate::MappedObjectAddrs, crate::MappedObjectAddrs), TwzError> {
-    let info = secgate::get_caller().ok_or(TwzError::NOT_SUPPORTED)?;
-    use crate::mon::space::MapInfo;
-    if unsafe { !__is_monitor_ready() } {
-        return Err(ResourceError::Unavailable.into());
-    }
-    let monitor = crate::mon::get_monitor();
-    monitor
-        .map_pair(
-            info.source_context().unwrap_or(MONITOR_INSTANCE_ID),
-            MapInfo { id, flags },
-            MapInfo {
-                id: id2,
-                flags: flags2,
-            },
-        )
-        .map(|(one, two)| (one.addrs(), two.addrs()))
-}
-
-#[secgate::entry(lib = "monitor-api")]
 pub fn monitor_rt_object_adjacent_map(n: usize) -> Result<crate::MappedObjectAddrs, TwzError> {
     let info = secgate::get_caller().ok_or(TwzError::NOT_SUPPORTED)?;
     if unsafe { !__is_monitor_ready() } {

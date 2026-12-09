@@ -378,23 +378,6 @@ impl Monitor {
         rc.map_object(info, handle)
     }
 
-    /// Map a pair of objects into a given compartment.
-    #[tracing::instrument(skip(self), level = tracing::Level::DEBUG)]
-    pub fn map_pair(
-        &self,
-        sctx: ObjID,
-        info: MapInfo,
-        info2: MapInfo,
-    ) -> Result<(MapHandle, MapHandle), TwzError> {
-        let (handle, handle2) =
-            crate::lockdiag::watched(self.space.lock().unwrap()).map_pair(info, info2)?;
-
-        let comp_mgr = crate::lockdiag::watched_read(self.comp_mgr, ThreadKey::get().unwrap());
-        let rc = comp_mgr.get(sctx)?;
-        rc.map_slots(vec![handle.clone(), handle2.clone()]);
-        Ok((handle, handle2))
-    }
-
     /// Unmap an object from a given compartmen.
     #[tracing::instrument(skip(self), level = tracing::Level::DEBUG)]
     pub fn unmap_object(&self, sctx: ObjID, info: MapInfo) {

@@ -192,15 +192,6 @@ pub fn monitor_rt_object_map(
 ) -> Result<crate::MappedObjectAddrs, TwzError> {
 }
 
-#[secgate::gatecall]
-pub fn monitor_rt_object_pair_map(
-    id: ObjID,
-    flags: twizzler_rt_abi::object::MapFlags,
-    id2: ObjID,
-    flags2: twizzler_rt_abi::object::MapFlags,
-) -> Result<(crate::MappedObjectAddrs, crate::MappedObjectAddrs), TwzError> {
-}
-
 /// Map the `n` (id, flags) entries of [ADJACENT_ENTRY_LEN] bytes the caller wrote to its simple
 /// buffer into adjacent slots, returning the first. See [object_adjacent_map].
 #[secgate::gatecall]
