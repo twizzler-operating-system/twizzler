@@ -175,11 +175,7 @@ impl<'a, T: DeviceSync> DmaRegion<T> {
             .map(|p| p.physical_address().try_into().map(|pa| PhysInfo::new(pa)))
             .collect();
 
-        self.dma_object()
-            .releasable_pins
-            .lock()
-            .unwrap()
-            .push(token);
+        self.dma_object().hold_pin(token);
         self.backing = Some((backing.map_err(|_| GenericError::Other)?, token));
 
         Ok(())
@@ -253,12 +249,7 @@ impl<'a, T: DeviceSync> DmaRegion<T> {
         let Some((_, token)) = self.backing.take() else {
             return;
         };
-        let dma = self.dma_object();
-        let mut pins = dma.releasable_pins.lock().unwrap();
-        if let Some(pos) = pins.iter().position(|t| *t == token) {
-            pins.swap_remove(pos);
-            super::object::release_pin(dma.object().id(), token);
-        }
+        self.dma_object().release_pin(token);
     }
 
     /// Get a reference to the DMA memory.
