@@ -47,7 +47,8 @@ fn usage() -> ! {
            udp-send <count>         send `count` datagrams\n  \
            udp-echo <attempts>      send pings until one is answered, up to `attempts`\n  \
            serve-echo <idle_ms>     listen, accept one connection, echo until EOF (benchmarks)\n  \
-           serve-udp-echo <idle_ms> listen, echo datagrams back until idle for `idle_ms`"
+           serve-udp-echo <idle_ms> listen, echo datagrams back until idle for `idle_ms`\n  \
+           bind <tcp|udp>           bind the address and exit"
     );
     std::process::exit(2)
 }
@@ -87,6 +88,7 @@ fn main() -> ExitCode {
         "udp-echo" => udp_echo(target, arg.parse().unwrap_or(20)),
         "serve-echo" => serve_echo(target, arg.parse().unwrap_or(20_000)),
         "serve-udp-echo" => serve_udp_echo(target, arg.parse().unwrap_or(20_000)),
+        "bind" => bind_only(target, arg),
         _ => usage(),
     };
 
@@ -635,6 +637,14 @@ fn wait_readable_until(rw: &ArmedWait, idle: Duration) -> bool {
             std::thread::sleep(Duration::from_millis(1) - elapsed);
         }
     }
+}
+
+fn bind_only(addr: &str, proto: &str) -> std::io::Result<()> {
+    match proto {
+        "udp" => drop(UdpSocket::bind(addr)?),
+        _ => drop(TcpListener::bind(addr)?),
+    }
+    Ok(())
 }
 
 /// Largest single echo chunk. Sized above the benchmark's block so a bulk transfer is not

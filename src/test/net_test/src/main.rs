@@ -1160,3 +1160,31 @@ fn nonblocking_accept_does_not_wait() {
         "accept waited {waited:?}"
     );
 }
+
+/// Whether a peer at `peer_addr` can bind `port` (`proto` is `tcp` or `udp`), trying for a while:
+/// a datagram socket's port comes back only once the engine has released the socket.
+fn peer_can_bind(peer_addr: &str, port: u16, proto: &str, tries: usize) -> bool {
+    (0..tries).any(|i| {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let peer = spawn_peer(peer_addr, "bind", &format!("{peer_addr}:{port}"), proto);
+        peer_status(peer, "bind")
+    })
+}
+
+/// A listener holds its port against every other process until it is dropped, and not after.
+#[test]
+fn dropped_listener_gives_its_port_back() {
+    setup();
+    let listener = TcpListener::bind("0.0.0.0:7731").expect("bind");
+    assert!(
+        !peer_can_bind("10.0.2.131", 7731, "tcp", 1),
+        "two processes bound one port"
+    );
+    drop(listener);
+    assert!(
+        peer_can_bind("10.0.2.132", 7731, "tcp", 1),
+        "the port of a dropped listener stayed taken"
+    );
+}

@@ -54,6 +54,7 @@ pub struct SmolTcpListener {
 impl Drop for SmolTcpListener {
     fn drop(&mut self) {
         ENGINE.core.lock().unwrap().unlisten(self.port);
+        ENGINE.return_port(self.port);
         // The RSTs for connections nobody accepted still have to be transmitted.
         super::engine::wake_after_close();
     }
