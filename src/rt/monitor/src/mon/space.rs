@@ -203,7 +203,7 @@ impl Space {
         // two live mappings — after which the first handle to drop unmaps the *other* load's slot
         // while it is still relocating. These handles own their slots outright instead.
         // Two exclusive handles per pair; see SLOT_UNMAPS_SENT for the paired release count.
-        PAIR_HANDLES_MADE.fetch_add(2, core::sync::atomic::Ordering::Relaxed);
+        EXCLUSIVE_HANDLES_MADE.fetch_add(2, core::sync::atomic::Ordering::Relaxed);
         Ok((
             Arc::new(MapHandleInner::new_exclusive(
                 info,
@@ -246,7 +246,7 @@ impl Space {
                 return Err(e);
             }
         }
-        PAIR_HANDLES_MADE.fetch_add(infos.len(), core::sync::atomic::Ordering::Relaxed);
+        EXCLUSIVE_HANDLES_MADE.fetch_add(infos.len(), core::sync::atomic::Ordering::Relaxed);
         Ok(infos
             .iter()
             .enumerate()
@@ -365,12 +365,13 @@ impl Space {
     }
 }
 
-/// Allows us to call handle_drop and do all the hard work in the caller, since
-/// the caller probably had to hold a lock to call these functions.
-/// Exclusive pair-handles created; see [unmapper::SLOT_UNMAPS_SENT] for releases.
-pub(crate) static PAIR_HANDLES_MADE: core::sync::atomic::AtomicUsize =
+/// Exclusive handles created (pair and adjacent maps); see [unmapper::SLOT_UNMAPS_SENT] for
+/// releases.
+pub(crate) static EXCLUSIVE_HANDLES_MADE: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
+/// Allows us to call handle_drop and do all the hard work in the caller, since
+/// the caller probably had to hold a lock to call these functions.
 pub(crate) struct UnmapOnDrop {
     slot: usize,
 }

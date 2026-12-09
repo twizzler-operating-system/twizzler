@@ -347,7 +347,7 @@ fn cleaner_thread_main(
                 // stall between unload and RunComp destruction.
                 tracing::info!(
                     "PAIR-CENSUS: pair-handles made {} slot-unmaps sent {} unmapper-depth {} cleanups {} runcomp-drops {}",
-                    crate::mon::space::PAIR_HANDLES_MADE.load(Ordering::Relaxed),
+                    crate::mon::space::EXCLUSIVE_HANDLES_MADE.load(Ordering::Relaxed),
                     crate::mon::space::SLOT_UNMAPS_SENT.load(Ordering::Relaxed),
                     monitor.unmapper.get().map(|u| u.depth()).unwrap_or(0),
                     crate::mon::compartment::CLEANUPS_DONE.load(Ordering::Relaxed),
