@@ -110,6 +110,20 @@ impl SmolTcpListener {
     /// Listen on the first of `addrs` whose port can be had.
     pub fn bind<A: ToSocketAddrs>(addrs: A) -> Result<SmolTcpListener, Error> {
         for addr in addrs.to_socket_addrs()? {
+            // The stack has one address, so a listener on it, on any address or on loopback
+            // takes whatever arrives; no other address can be listened on.
+            let ip = addr.ip();
+            let ours = ip.is_unspecified()
+                || ip.is_loopback()
+                || ENGINE.with_iface_for(addr, |iface| {
+                    iface
+                        .ip_addrs()
+                        .iter()
+                        .any(|cidr| std::net::IpAddr::from(cidr.address()) == ip)
+                }) == Some(true);
+            if !ours {
+                continue;
+            }
             // Port 0 asks for any port.
             let Some(port) = ENGINE.allocate_port(Some(addr.port()).filter(|p| *p != 0)) else {
                 continue;

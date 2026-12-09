@@ -1227,3 +1227,12 @@ fn dropped_udp_socket_gives_its_port_back() {
         "the port of a dropped socket stayed taken"
     );
 }
+
+/// A listener cannot be bound to an address this process does not have.
+#[test]
+fn bind_to_a_foreign_address_fails() {
+    setup();
+    TcpListener::bind("10.0.2.77:7734").expect_err("bound an address that is not ours");
+    TcpListener::bind((SELF_ADDR, 7734)).expect("bind our own address");
+    TcpListener::bind("127.0.0.1:7735").expect("bind loopback");
+}
