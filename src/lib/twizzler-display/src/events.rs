@@ -249,29 +249,25 @@ impl EventQueue {
 
     /// Block until an event arrives or `timeout` has passed.
     pub fn wait_timeout(&self, timeout: Duration) -> Option<Event> {
-        let end = Instant::now() + timeout;
-        loop {
-            if let Some(ev) = self.poll() {
-                return Some(ev);
-            }
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return None;
-            }
-            if let Some(sleep) = self.waitpoint() {
-                let _ = sys_thread_sync(&mut [ThreadSync::new_sleep(sleep)], Some(left));
-            }
-        }
+        self.wait_until(Instant::now().checked_add(timeout))
     }
 
     /// Block until an event arrives.
     pub fn wait(&self) -> Event {
+        self.wait_until(None).unwrap()
+    }
+
+    fn wait_until(&self, end: Option<Instant>) -> Option<Event> {
         loop {
             if let Some(ev) = self.poll() {
-                return ev;
+                return Some(ev);
+            }
+            let left = end.map(|end| end.saturating_duration_since(Instant::now()));
+            if left.is_some_and(|left| left.is_zero()) {
+                return None;
             }
             if let Some(sleep) = self.waitpoint() {
-                let _ = sys_thread_sync(&mut [ThreadSync::new_sleep(sleep)], None);
+                let _ = sys_thread_sync(&mut [ThreadSync::new_sleep(sleep)], left);
             }
         }
     }
