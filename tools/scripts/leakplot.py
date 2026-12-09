@@ -7,9 +7,9 @@ way the in-guest code does, and plots one grid per operation with the fit overla
 The fit is deliberately duplicated rather than trusted from the log: the guest's numbers are the
 verdict of record, and a disagreement between the two is worth seeing.
 
-    tools/leakplot.py boot.log -o out/
-    tools/leakplot.py boot.log --summary-only
-    many.py --autostart leakcheck ... && tools/leakplot.py <log> -o leakout/
+    tools/scripts/leakplot.py boot.log -o out/
+    tools/scripts/leakplot.py boot.log --summary-only
+    tools/scripts/many.py --autostart leakcheck ... && tools/scripts/leakplot.py <log> -o leakout/
 """
 
 import argparse

@@ -18,8 +18,8 @@ backtrace and not a real unwind. Read it as "the kernel was recently in these fu
 first" -- in practice that is enough to name the caller, which is the thing RIP omits.
 
 Usage:
-    ./symbolize.py target/results/.../round1-release-nokvm-smp2-FAILED.log [--profile release]
-    ./symbolize.py <log> --frames 20     # show more candidate frames per cpu
+    tools/scripts/symbolize.py target/results/.../round1-release-nokvm-smp2-FAILED.log [--profile release]
+    tools/scripts/symbolize.py <log> --frames 20     # show more candidate frames per cpu
 """
 
 import argparse
@@ -30,7 +30,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 CPU_RE = re.compile(r"CPU#(\d+)\b")
 # The monitor puts RIP, CPL and HLT on one line, which is everything the verdict needs.

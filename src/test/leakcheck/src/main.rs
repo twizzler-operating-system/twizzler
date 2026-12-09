@@ -5,7 +5,8 @@
 //! cached, or both: a before/after delta around one operation measures caching, not leaking.
 //!
 //! Output goes through the kernel console (not stdout) so a serial log always has it, one line per
-//! sample and one per fit, both machine-readable. `tools/leakplot.py` turns a log into graphs.
+//! sample and one per fit, both machine-readable. `tools/scripts/leakplot.py` turns a log into
+//! graphs.
 
 mod census;
 mod fit;

@@ -12,7 +12,8 @@
 //! `tools/xtask/src/qemu.rs`), so a bare `cargo xtask test`/`start-qemu` boot has one vCPU and
 //! `available_parallelism` returns 1 -- every phase here then runs unthreaded while still
 //! printing plausible numbers. Every line that depends on concurrency reports the vCPU count
-//! next to the thread count for that reason. `many.py` passes `-smp` through explicitly.
+//! next to the thread count for that reason. `tools/scripts/many.py` passes `-smp` through
+//! explicitly.
 //!
 //! The write passes (create/write/close/rewrite/close2/unlink into `wdir`) run after the read
 //! passes so the read numbers stay comparable with pre-write-bench runs. On Twizzler, dropping

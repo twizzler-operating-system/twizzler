@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 CLOCK_TICKS = os.sysconf("SC_CLK_TCK")
 RESULTS_ROOT = REPO_ROOT / "target" / "results"
 WORK_ROOT = REPO_ROOT / "target" / "many-work"
@@ -30,7 +30,7 @@ WORK_ROOT = REPO_ROOT / "target" / "many-work"
 # The sweep's own schedule, so an ETA knows what is still pending. Imported rather than
 # reimplemented: which configurations a sweep runs is many.py's decision, and a stale copy of it
 # here would be wrong in exactly the cases an ETA matters.
-sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     import many
 except ImportError:  # still useful without an ETA

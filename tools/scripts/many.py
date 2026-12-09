@@ -79,7 +79,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 
-REPO_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # What the default matrix sweeps. `full-debug` is deliberately not here: it is a real xtask profile
 # and selectable by name, but it is slower than debug and adds a third of the matrix for no

@@ -1,8 +1,8 @@
 #!/bin/bash
 # Run x.py with the environment `cargo xtask toolchain ports rust` normally sets.
-# Must be invoked from the repo root: rt-abi's build.rs locates bindgen via $PWD/toolchain/install/bin.
+# Runs from the repo root: rt-abi's build.rs locates bindgen via $PWD/toolchain/install/bin.
 set -euo pipefail
-cd /scratch/dbittman/review/twizzler
+cd "$(dirname "$0")/../.."
 export PATH="$(readlink -f toolchain/install/bin):$PATH"
 export BOOTSTRAP_SKIP_TARGET_SANITY=1
 export TWIZZLER_ABI_SYSROOTS=$(readlink -f toolchain/install/sysroots)
