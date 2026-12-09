@@ -40,6 +40,7 @@ fn usage() -> ! {
            connect-drop <linger_ms> connect, send `bye`, drop the stream, then linger\n  \
            connect-n <count>        `count` sequential connections, one at a time\n  \
            connect-trickle <count>  connect, send `count` spaced 100-byte pieces of the bulk pattern\n  \
+           connect-burst <count>    `count` connections at once, each echoing its number\n  \
            connect-stall <ms>       connect, read nothing for `ms`, then read to end of stream\n  \
            connect-recv <len>       connect, read `len` bytes of the bulk pattern, expect EOF\n  \
            connect-halfclose <msg>  connect, send msg, shut down writing, read the reply back\n  \
@@ -78,6 +79,7 @@ fn main() -> ExitCode {
         "connect-drop" => connect_drop(target, arg.parse().unwrap_or(2000)),
         "connect-n" => connect_repeatedly(target, arg.parse().unwrap_or(2)),
         "connect-trickle" => connect_trickle(target, arg.parse().unwrap_or(4)),
+        "connect-burst" => connect_burst(target, arg.parse().unwrap_or(16)),
         "connect-stall" => connect_stall(target, arg.parse().unwrap_or(1000)),
         "connect-recv" => connect_recv(target, arg.parse().unwrap_or(0)),
         "connect-halfclose" => connect_halfclose(target, arg),
@@ -252,6 +254,42 @@ fn connect_trickle(target: &str, count: usize) -> std::io::Result<()> {
     drop(stream);
     // As in `connect_drop`: the FIN needs a poll pass before the compartment goes away.
     sleep(Duration::from_millis(500));
+    Ok(())
+}
+
+/// Open `count` connections at the same moment; each sends its number and must get it back.
+fn connect_burst(target: &str, count: u32) -> std::io::Result<()> {
+    let gate = std::sync::Arc::new(std::sync::Barrier::new(count as usize));
+    let threads: Vec<_> = (0..count)
+        .map(|i| {
+            let (gate, target) = (gate.clone(), target.to_string());
+            std::thread::spawn(move || -> std::io::Result<()> {
+                gate.wait();
+                let mut stream = TcpStream::connect(&target)?;
+                stream.set_read_timeout(Some(3 * READ_TIMEOUT))?;
+                stream.write_all(&i.to_be_bytes())?;
+                let mut echo = [0u8; 4];
+                stream.read_exact(&mut echo)?;
+                if echo != i.to_be_bytes() {
+                    return Err(std::io::Error::other("echo mismatch"));
+                }
+                Ok(())
+            })
+        })
+        .collect();
+    let mut failed = 0;
+    for (i, thread) in threads.into_iter().enumerate() {
+        if let Err(e) = thread.join().unwrap() {
+            eprintln!("connection {}: {}", i, e);
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        return Err(std::io::Error::other(format!(
+            "{} of {} connections failed",
+            failed, count
+        )));
+    }
     Ok(())
 }
 

@@ -271,11 +271,7 @@ fn listener_reports_pending_connection_without_data() {
 /// How many connections `clear_listener_rearms_across_accepts` drives through the listener.
 ///
 /// Two would be enough to catch the original bug -- with it, connection 1 reports and connection 2
-/// is silent. This is larger for a reason the bug does not motivate but the fix does: smoltcp
-/// hands each SYN to the first matching socket in `SocketSet` order, so with `BACKLOG = 8` the
-/// first eight connections all land on sockets `bind()` created. Only from the ninth does a
-/// connection reach a socket that `accept()` added to the group, which is the wiring the fix
-/// introduced and the part most likely to be wrong.
+/// is silent. A few more cost nothing.
 const REARM_CONNECTIONS: usize = 10;
 
 /// LISTENER-REARM. An EV_CLEAR registration on a listener must re-arm after each accept.
@@ -1089,4 +1085,48 @@ fn connect_to_a_dead_address_times_out() {
     assert_eq!(err, twizzler_rt_abi::error::TwzError::TIMED_OUT);
     assert!(start.elapsed() >= IO_TIMEOUT, "connect gave up early");
     twizzler_rt_abi::fd::twz_rt_fd_close(fd);
+}
+
+// --- accept backlog --------------------------------------------------------------------------
+
+/// Accept `count` connections that all arrive at once, slower than they arrive, and require every
+/// one to be served: none reset, none lost, none twice. The peer fails if any connect or echo does.
+fn serve_burst(port: u16, peer_addr: &str, count: usize) {
+    setup();
+    let listener = TcpListener::bind(("0.0.0.0", port)).expect("bind");
+    let peer = spawn_peer(
+        peer_addr,
+        "connect-burst",
+        &format!("10.0.2.100:{port}"),
+        &count.to_string(),
+    );
+    let mut seen = vec![false; count];
+    for _ in 0..count {
+        // Long enough for a connection whose first SYN was dropped to come back.
+        let mut stream = accept_within(&listener, 2 * PEER_TIMEOUT, "burst");
+        stream.set_read_timeout(Some(PEER_TIMEOUT)).expect("set");
+        let mut id = [0u8; 4];
+        stream.read_exact(&mut id).expect("read");
+        let n = u32::from_be_bytes(id) as usize;
+        assert!(
+            n < count && !seen[n],
+            "connection {n} is unknown or came twice"
+        );
+        seen[n] = true;
+        stream.write_all(&id).expect("write");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    expect_peer_ok(peer, "connect-burst");
+}
+
+/// A burst that fits in the listener's limit on connections not yet accepted.
+#[test]
+fn burst_of_64_connections_is_served() {
+    serve_burst(7721, "10.0.2.121", 64);
+}
+
+/// A burst over the limit: the excess SYNs are dropped, not reset, and come back by retransmission.
+#[test]
+fn burst_of_200_connections_is_served() {
+    serve_burst(7722, "10.0.2.122", 200);
 }

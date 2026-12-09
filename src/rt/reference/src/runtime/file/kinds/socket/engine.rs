@@ -15,7 +15,7 @@ use secgate::{
     TwzError,
 };
 use smoltcp::{
-    iface::{Config, Interface, SocketHandle, SocketSet},
+    iface::{Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet},
     socket::{
         dns::Socket as DnsSocket,
         // NOTE: this shadows the `Socket` *enum*. A bare `Socket` in this file means
@@ -26,7 +26,10 @@ use smoltcp::{
         udp::Socket as SmolUdpSocket,
     },
     time::{Duration, Instant},
-    wire::{IpAddress, IpCidr, Ipv4Address, Ipv6Address},
+    wire::{
+        EthernetFrame, EthernetProtocol, IpAddress, IpCidr, IpEndpoint, IpProtocol, Ipv4Address,
+        Ipv4Packet, Ipv6Address, Ipv6Packet, TcpPacket,
+    },
 };
 use twizzler_abi::syscall::{
     sys_thread_sync, ThreadSync, ThreadSyncFlags, ThreadSyncReference, ThreadSyncSleep,
@@ -34,6 +37,8 @@ use twizzler_abi::syscall::{
 };
 use twizzler_net::{net_alloc_port, net_release_port, NetClient, NetClientConfig};
 use twizzler_rt_abi::bindings::{wait_kind, WAIT_READ, WAIT_WRITE};
+
+use super::smoltcp::{SocketBuffer, RX_BUF_SIZE, TX_BUF_SIZE};
 
 pub struct Engine {
     pub(super) core: Arc<Mutex<Core>>,
@@ -49,10 +54,9 @@ pub(crate) enum SockKind {
     Udp,
 }
 
-/// Identity of a readiness source. Usually one socket -- but a listener's accept queue is several
-/// listening sockets whose readiness is the OR over the group, and `accept()` swaps handles in and
-/// out of that group, so no individual `SocketHandle` can name the thing a poller registered
-/// against.
+/// Identity of a readiness source. Usually one socket -- but a listener's is the OR over the
+/// connections waiting to be accepted, which come and go, so no individual `SocketHandle` can name
+/// the thing a poller registered against.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum WaitKey {
     Sock(SocketHandle),
@@ -87,19 +91,10 @@ pub(crate) enum WaitKey {
 /// waits for an EOF that cannot come.
 ///
 /// Waiting for the handshake closes that window and is what accept() is supposed to mean anyway.
-/// The connection stays pending in the backlog meanwhile, and the transition to ESTABLISHED happens
-/// inside a poll pass, which republishes readiness -- so a waiter still gets its edge.
-///
-/// The cost, which is real and currently unmitigated: a handshake that never completes (the client
-/// vanished, or its final ACK is lost for good) pins a backlog slot invisibly and forever. It is
-/// not ready, so it is never accepted; `accept()`'s repair branch only fires on `!is_open()`, and
-/// SYN-RECEIVED is open, so it is never rebound; and smoltcp only reaps such a socket via
-/// `timed_out()`, which needs `Socket::set_timeout`, defaults to `None`, and is never set here.
-/// With `BACKLOG` of them a listener goes silently deaf. The fix would be a timeout on the
-/// *listening* sockets, cleared in `accept()` -- note it must be cleared, because `remote_last_ts`
-/// is refreshed on every received packet, so a timeout left on an accepted socket would abort
-/// idle-but-healthy connections.
-pub(super) fn listener_socket_ready(socket: &Socket<'_>) -> bool {
+/// The connection stays pending meanwhile, and the transition to ESTABLISHED happens inside a poll
+/// pass, which republishes readiness -- so a waiter still gets its edge. A handshake that never
+/// completes is reaped by `HALF_OPEN_TIMEOUT`.
+fn listener_socket_ready(socket: &Socket<'_>) -> bool {
     socket.is_active() && socket.state() != State::SynReceived
 }
 
@@ -152,9 +147,11 @@ pub(crate) struct Core {
     /// Reused readiness-aggregation scratch for `poll` — it ran on every productive pass with a
     /// fresh alloc. Taken/returned around the borrow of `socketset`.
     agg_scratch: HashMap<WaitKey, (bool, bool)>,
-    // Listening sockets -> the listener group they belong to. Membership is also what marks a
-    // socket as a listener, which is what selects listener_socket_ready over can_recv/can_send.
+    // Sockets waiting to be accepted -> their listener's group. Membership is also what selects
+    // listener_socket_ready over can_recv/can_send.
     groups: HashMap<SocketHandle, u64>,
+    /// Bound TCP ports.
+    listeners: HashMap<u16, Listener>,
     /// Last TCP state seen per listener-group member, for the `--diag=net` GROUPSTATE trace.
     group_last_state: std::cell::RefCell<HashMap<SocketHandle, State>>,
     /// Handles currently present in `socketset`.
@@ -166,6 +163,92 @@ pub(crate) struct Core {
     /// "not present -> not ready" answer while making the common case a hash lookup instead of a
     /// walk of every socket.
     live: HashSet<SocketHandle>,
+}
+
+struct Listener {
+    group: u64,
+    /// Bound on `pending`.
+    limit: usize,
+    /// Connections not yet accepted, oldest first, each a socket made for one SYN.
+    pending: Vec<SocketHandle>,
+}
+
+/// Reaps a handshake that starts and never finishes: nothing else would, since a socket in
+/// SYN-RECEIVED is neither ready nor closed. smoltcp counts it from the last packet received, so
+/// it is cleared once the handshake completes (`reap_pending`) or an idle established connection
+/// would be aborted.
+const HALF_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The remote endpoint and local port of a TCP connection request, if `frame` is one.
+fn tcp_syn(frame: &[u8]) -> Option<(IpEndpoint, u16)> {
+    let eth = EthernetFrame::new_checked(frame).ok()?;
+    let (src, payload): (IpAddress, &[u8]) = match eth.ethertype() {
+        EthernetProtocol::Ipv4 => {
+            let ip = Ipv4Packet::new_checked(eth.payload()).ok()?;
+            if ip.next_header() != IpProtocol::Tcp || ip.more_frags() || ip.frag_offset() != 0 {
+                return None;
+            }
+            (ip.src_addr().into(), ip.payload())
+        }
+        EthernetProtocol::Ipv6 => {
+            let ip = Ipv6Packet::new_checked(eth.payload()).ok()?;
+            if ip.next_header() != IpProtocol::Tcp {
+                return None;
+            }
+            (ip.src_addr().into(), ip.payload())
+        }
+        _ => return None,
+    };
+    let tcp = TcpPacket::new_checked(payload).ok()?;
+    (tcp.syn() && !tcp.ack()).then(|| (IpEndpoint::new(src, tcp.src_port()), tcp.dst_port()))
+}
+
+/// Called with each inbound frame before smoltcp processes it. smoltcp has no accept queue -- a
+/// listening socket becomes the connection -- so a SYN for a bound port gets a listening socket
+/// made for it here. Returns false if the frame is to be dropped instead: the listener is full,
+/// and the peer will retransmit its SYN.
+fn admit_syn(
+    frame: &[u8],
+    socketset: &mut SocketSet<'static>,
+    listeners: &mut HashMap<u16, Listener>,
+    groups: &mut HashMap<SocketHandle, u64>,
+    live: &mut HashSet<SocketHandle>,
+) -> bool {
+    let Some((remote, port)) = tcp_syn(frame) else {
+        return true;
+    };
+    let Some(listener) = listeners.get_mut(&port) else {
+        return true;
+    };
+    // A retransmitted SYN belongs to the socket its first copy made, and a socket left listening
+    // (see `reap_pending`) takes the next new one.
+    let taken = socketset.iter().any(|(handle, sock)| match sock {
+        smoltcp::socket::Socket::Tcp(sock) => {
+            (sock.remote_endpoint() == Some(remote)
+                && sock.local_endpoint().is_some_and(|l| l.port == port))
+                || (sock.state() == State::Listen && groups.get(&handle) == Some(&listener.group))
+        }
+        _ => false,
+    });
+    if taken {
+        return true;
+    }
+    if listener.pending.len() >= listener.limit {
+        return false;
+    }
+    let mut sock = Socket::new(
+        SocketBuffer::new(vec![0; RX_BUF_SIZE]),
+        SocketBuffer::new(vec![0; TX_BUF_SIZE]),
+    );
+    if sock.listen(port).is_err() {
+        return true;
+    }
+    sock.set_timeout(Some(HALF_OPEN_TIMEOUT));
+    let handle = socketset.add(sock);
+    live.insert(handle);
+    groups.insert(handle, listener.group);
+    listener.pending.push(handle);
+    true
 }
 
 struct IfaceSet {
@@ -183,13 +266,36 @@ impl IfaceSet {
         self.ifaces.push(iface);
     }
 
-    fn poll(&mut self, socketset: &mut SocketSet<'static>) -> bool {
+    /// `admit` sees each inbound frame first, and has it dropped by returning false.
+    fn poll(
+        &mut self,
+        socketset: &mut SocketSet<'static>,
+        admit: &mut dyn FnMut(&[u8], &mut SocketSet<'static>) -> bool,
+    ) -> bool {
         let mut ready = false;
         for iface in &mut self.ifaces {
             POLL_SUB.store(11, Ordering::Relaxed);
-            // 0.13 returns PollResult rather than a bool; SocketStateChanged is the old `true`.
-            ready |= iface.poll(Instant::now(), &mut self.device, socketset)
-                == smoltcp::iface::PollResult::SocketStateChanged;
+            // `Interface::poll`, taken apart to get at the frames one at a time.
+            let now = Instant::now();
+            iface.poll_maintenance(now);
+            loop {
+                if let Some(frame) = self.device.peek_rx() {
+                    if !admit(frame, socketset) {
+                        self.device.drop_rx();
+                        continue;
+                    }
+                }
+                match iface.poll_ingress_single(now, &mut self.device, socketset) {
+                    PollIngressSingleResult::None => break,
+                    PollIngressSingleResult::PacketProcessed => {}
+                    PollIngressSingleResult::SocketStateChanged => ready = true,
+                }
+            }
+            while iface.poll_egress(now, &mut self.device, socketset)
+                == PollResult::SocketStateChanged
+            {
+                ready = true;
+            }
             POLL_SUB.store(12, Ordering::Relaxed);
         }
         // `iface.poll` is the only caller of `NetClient::transmit`, so this is the one place a
@@ -268,7 +374,7 @@ static ENGINE_WAKES: AtomicU64 = AtomicU64::new(0);
 /// `check_completions`) plus `notify` for same-compartment changes, and a half-open connection --
 /// previously the one state that could sit forever with no deadline -- now carries a socket
 /// timeout that gives `poll_delay` a real deadline for exactly as long as the half-open exists
-/// (see `LISTENER_HALF_OPEN_TIMEOUT`). Anything still missing is a hang the stall watchdog names,
+/// (see `HALF_OPEN_TIMEOUT`). Anything still missing is a hang the stall watchdog names,
 /// which is the point: a missed wake should be a fault someone can see, not latency absorbed by a
 /// timer that hides it.
 const POLL_FALLBACK_MS: Option<u64> = None;
@@ -1251,8 +1357,8 @@ impl Engine {
         .unwrap();
     }
 
-    pub fn add_socket(&self, socket: Socket<'static>, group: Option<u64>) -> SocketHandle {
-        self.core.lock().unwrap().add_socket(socket, group)
+    pub fn add_socket(&self, socket: Socket<'static>) -> SocketHandle {
+        self.core.lock().unwrap().add_socket(socket)
     }
 
     pub fn add_udp_socket(&self, socket: SmolUdpSocket<'static>) -> SocketHandle {
@@ -1421,6 +1527,7 @@ impl Core {
             tracking: Vec::new(),
             agg_scratch: HashMap::new(),
             groups: HashMap::new(),
+            listeners: HashMap::new(),
             group_last_state: std::cell::RefCell::new(HashMap::new()),
             live: HashSet::new(),
         }
@@ -1439,33 +1546,100 @@ impl Core {
         handle
     }
 
-    /// Add a socket, optionally as a member of listener group `group` (see WaitKey).
-    pub fn add_socket(&mut self, sock: Socket<'static>, group: Option<u64>) -> SocketHandle {
+    pub fn add_socket(&mut self, sock: Socket<'static>) -> SocketHandle {
         let handle = self.socketset.add(sock);
         self.live.insert(handle);
-        match group {
-            // The group's words belong to the group, not to any one member: resetting them here
-            // would drop a sibling's pending connection on the floor.
-            Some(group) => {
-                self.groups.insert(handle, group);
-            }
-            None => WAITERS.init_waiter(WaitKey::Sock(handle)),
-        }
+        WAITERS.init_waiter(WaitKey::Sock(handle));
         handle
+    }
+
+    /// Start taking connections on `port`, with readiness published as `group`. False if the port
+    /// already has a listener.
+    pub fn listen(&mut self, port: u16, group: u64, limit: usize) -> bool {
+        if self.listeners.contains_key(&port) {
+            return false;
+        }
+        let pending = Vec::new();
+        self.listeners.insert(
+            port,
+            Listener {
+                group,
+                limit,
+                pending,
+            },
+        );
+        true
+    }
+
+    /// Stop listening on `port`, resetting the connections nobody accepted, and free its group.
+    pub fn unlisten(&mut self, port: u16) {
+        let Some(listener) = self.listeners.remove(&port) else {
+            return;
+        };
+        for handle in listener.pending {
+            self.get_mutable_socket(handle).abort();
+            self.retire_socket(handle);
+        }
+        WAITERS.free_group(listener.group);
+    }
+
+    pub fn accept_ready(&self, port: u16) -> bool {
+        self.listeners.get(&port).is_some_and(|listener| {
+            listener
+                .pending
+                .iter()
+                .any(|h| listener_socket_ready(self.socketset.get(*h)))
+        })
+    }
+
+    /// Take the oldest established connection on `port`, as a stream socket with a readiness
+    /// identity of its own.
+    pub fn accept(&mut self, port: u16) -> Option<(SocketHandle, SocketAddr)> {
+        let listener = self.listeners.get_mut(&port)?;
+        let idx = listener
+            .pending
+            .iter()
+            .position(|h| listener_socket_ready(self.socketset.get(*h)))?;
+        let (handle, group) = (listener.pending.remove(idx), listener.group);
+        let remote = self.get_mutable_socket(handle).remote_endpoint().unwrap();
+        self.groups.remove(&handle);
+        WAITERS.init_waiter(WaitKey::Sock(handle));
+        self.refresh_waiter(handle);
+        self.refresh_group(group);
+        Some((handle, SocketAddr::from((remote.addr, remote.port))))
+    }
+
+    /// Release pending sockets that will never be accepted: closed (the handshake timed out, or
+    /// the connection was reset before accept), or listening again (their SYN was not taken, or
+    /// the handshake was reset). The next SYN gets a fresh one.
+    fn reap_pending(&mut self) {
+        let mut dead = Vec::new();
+        for listener in self.listeners.values_mut() {
+            listener.pending.retain(|h| {
+                let sock = self.socketset.get_mut::<Socket<'static>>(*h);
+                match sock.state() {
+                    State::Closed | State::Listen => {
+                        dead.push(*h);
+                        false
+                    }
+                    State::SynReceived => true,
+                    // The handshake is done, and an established connection may sit idle.
+                    _ => {
+                        sock.set_timeout(None);
+                        true
+                    }
+                }
+            });
+        }
+        for handle in dead {
+            self.release_socket(handle);
+        }
     }
 
     fn wait_key(&self, handle: SocketHandle) -> WaitKey {
         match self.groups.get(&handle) {
             Some(&group) => WaitKey::Group(group),
             None => WaitKey::Sock(handle),
-        }
-    }
-
-    /// Take `handle` out of its listener group and give it a readiness identity of its own -- what
-    /// `accept()` does to the socket it hands back as a stream.
-    pub fn detach_from_group(&mut self, handle: SocketHandle) {
-        if self.groups.remove(&handle).is_some() {
-            WAITERS.init_waiter(WaitKey::Sock(handle));
         }
     }
 
@@ -1509,14 +1683,8 @@ impl Core {
         self.live.remove(&handle);
         self.socketset.remove(handle);
         match group {
-            Some(group) => {
-                // The group outlives its members, so recompute rather than forcing it ready --
-                // unless this was the last one, in which case the identity itself is done.
-                self.refresh_group(group);
-                if !self.groups.values().any(|g| *g == group) {
-                    WAITERS.free_group(group);
-                }
-            }
+            // The group outlives its members, so recompute rather than forcing it ready.
+            Some(group) => self.refresh_group(group),
             // Closing must wake both a blocked reader and a blocked writer, so mark both sides
             // ready: mark_waiter only wakes a side it transitions to ready.
             None => WAITERS.mark_waiter(WaitKey::Sock(handle), true, true),
@@ -1668,10 +1836,6 @@ impl Core {
                         }] += 1;
                     }
                 }
-                // A listener that is not ready is the whole question: `listener_socket_ready`
-                // excludes SYN-RECEIVED deliberately, and nothing ever reaps a socket stuck
-                // there, so a backlog of them goes silently deaf. This says whether that is
-                // what is happening rather than leaving it as a reading of the source.
                 if !read {
                     let n = GROUP_NOTREADY.fetch_add(1, Ordering::Relaxed) + 1;
                     if n.is_power_of_two() {
@@ -1688,9 +1852,19 @@ impl Core {
         ENGINE_POLLS.fetch_add(1, Ordering::Relaxed);
         POLL_SUB.store(10, Ordering::Relaxed);
         let mut res = false;
+        let Self {
+            socketset,
+            listeners,
+            groups,
+            live,
+            ..
+        } = self;
         for ifaceset in &mut self.ifaceset {
-            res |= ifaceset.poll(&mut self.socketset);
+            res |= ifaceset.poll(socketset, &mut |frame, socketset| {
+                admit_syn(frame, socketset, listeners, groups, live)
+            });
         }
+        self.reap_pending();
         POLL_SUB.store(15, Ordering::Relaxed);
         if res {
             // Aggregate before publishing: several listening sockets share one WaitKey, and marking

@@ -28,7 +28,7 @@ use twizzler_rt_abi::{
 
 use super::engine::ENGINE;
 use crate::runtime::file::kinds::socket::engine::{
-    listener_socket_ready, stream_socket_ready, udp_socket_ready, SockKind, WaitKey, WAITERS,
+    stream_socket_ready, udp_socket_ready, SockKind, WaitKey, WAITERS,
 };
 
 pub type SocketBuffer<'a> = RingBuffer<'a, u8>;
@@ -37,53 +37,33 @@ pub type SocketBuffer<'a> = RingBuffer<'a, u8>;
 static UDP_RECV_OK: AtomicU64 = AtomicU64::new(0);
 static UDP_RECV_ERR: AtomicU64 = AtomicU64::new(0);
 
-const RX_BUF_SIZE: usize = 65536;
-/// Parity with rx, up from 8 KiB.
-///
-/// This bounds in-flight data from a sender regardless of what the peer advertises: at 8 KiB and
-/// an MSS of ~1474 that was ~5.5 segments, so raising the receive window elsewhere could not help
-/// a sender. Linux's `tcp_wmem` reaches 4 MiB, but that is a *ceiling under demand* -- it
-/// autotunes. Ours is a fixed allocation taken up front, and `SmolTcpListener::BACKLOG` is 8, so
-/// every bound port pays 8x this whether or not a connection ever arrives (1 MiB per listener at
-/// parity). Matching Linux's constant would be matching a symbol rather than a behaviour; if this
-/// still binds, the answer is autotuning, not a bigger number.
-const TX_BUF_SIZE: usize = 65536;
+pub(super) const RX_BUF_SIZE: usize = 65536;
+/// Parity with rx. This bounds in-flight data from a sender regardless of what the peer
+/// advertises, and it is a fixed allocation per connection rather than a ceiling under demand.
+pub(super) const TX_BUF_SIZE: usize = 65536;
 
-// a variant of std's tcplistener using smoltcp's api
+/// A bound TCP port. It owns no smoltcp socket: the engine makes one for each connection as its
+/// SYN arrives (`Core::admit_syn`) and `accept` takes the established ones.
 pub struct SmolTcpListener {
-    listeners: Mutex<Vec<Listener>>,
     local_addr: SocketAddr,
     port: u16,
-    // Stable identity for this listener's readiness. accept() swaps socket handles in and out of
-    // the backlog, so no individual handle can name the source a poller registered against; the
-    // group's words are the OR over whichever sockets are currently in it.
+    // Readiness identity: the OR over the connections waiting to be accepted.
     group: u64,
 }
 
-struct Listener {
-    socket_handle: SocketHandle,
-    local_addr: SocketAddr,
-    port: u16,
-}
-
-impl Drop for Listener {
+impl Drop for SmolTcpListener {
     fn drop(&mut self) {
-        if twizzler_net::diag_enabled("net") {
-            twizzler_abi::klog_println!("LISTENERDROP {:?} port={}", self.socket_handle, self.port);
-        }
-        ENGINE
-            .core
-            .lock()
-            .unwrap()
-            .get_mutable_socket(self.socket_handle)
-            .abort();
-        ENGINE.track(self.socket_handle, self.port, false, SockKind::Tcp);
-        // The RST abort() queued still has to be transmitted by the poll thread.
+        ENGINE.core.lock().unwrap().unlisten(self.port);
+        // The RSTs for connections nobody accepted still have to be transmitted.
         super::engine::wake_after_close();
     }
 }
 
 impl SmolTcpListener {
+    /// Connections that may wait to be accepted before further SYNs are dropped.
+    // TODO: take this from listen() once there is a register to carry it.
+    const BACKLOG: usize = 128;
+
     pub fn flags(&self) -> u32 {
         0
     }
@@ -91,17 +71,7 @@ impl SmolTcpListener {
     pub fn set_flags(&self, _flags: u32) {}
 
     pub fn can_read(&self) -> bool {
-        let mut core = ENGINE.core.lock().unwrap();
-        for listener in self.listeners.lock().unwrap().iter() {
-            // Must be the same predicate the engine publishes into the group's wait word: a live
-            // check that disagrees with the word makes an edge-triggered consumer wait for an edge
-            // that already happened. (can_recv() here also meant a pending connection went
-            // unreported until the client sent data.)
-            if listener_socket_ready(core.get_mutable_socket(listener.socket_handle)) {
-                return true;
-            }
-        }
-        false
+        ENGINE.core.lock().unwrap().accept_ready(self.port)
     }
 
     pub fn can_write(&self) -> bool {
@@ -119,15 +89,10 @@ impl SmolTcpListener {
     }
 
     pub fn waitpoint(&self, kind: wait_kind) -> Result<(Arc<AtomicU64>, u64), TwzError> {
-        // Engine liveness, reported from the *caller's* thread rather than from the engine's.
-        // Every previous readout rode on a line the poll thread had to emit, so a poll thread that
-        // stopped also stopped reporting that it had stopped -- four instruments in a row blinded
-        // the same way. A listener's waitpoint is driven by the waiting thread, which is the one
-        // still demonstrably running when this fails.
+        // Liveness is reported from here because the waiting thread is the one still running
+        // when the engine's own thread is not.
         super::engine::report_engine_liveness();
-        // See SmolTcpStream::waitpoint. Refreshing the group rather than one socket is the point:
-        // readiness here is "any of the backlog has a connection for accept()", and which socket
-        // that is changes on every accept.
+        // See SmolTcpStream::waitpoint.
         ENGINE.core.lock().unwrap().refresh_group(self.group);
         WAITERS.waitpoint(WaitKey::Group(self.group), kind)
     }
@@ -136,24 +101,28 @@ impl SmolTcpListener {
         ENGINE.core.lock().unwrap().refresh_group(self.group);
         WAITERS.down_waitpoint(WaitKey::Group(self.group), kind)
     }
-    /* each_addr():
-     * parameters:
-     * helper function for bind()
-     * processes each address given to see whether it can implement ToSocketAddr, then tries to
-     * listen on that addr keeps trying each address until one of them successfully listens
-     */
-    fn each_addr<A: ToSocketAddrs>(
-        sock_addrs: A,
-        s: &mut Socket<'static>,
-    ) -> Result<(u16, SocketAddr), Error> {
-        let addrs = sock_addrs.to_socket_addrs()?;
-        for addr in addrs {
-            if let Some(port) = ENGINE.allocate_port(Some(addr.port())) {
-                match s.listen(port) {
-                    Ok(_) => return Ok((port, addr)),
-                    Err(_) => {}
-                }
+
+    /// Listen on the first of `addrs` whose port can be had.
+    pub fn bind<A: ToSocketAddrs>(addrs: A) -> Result<SmolTcpListener, Error> {
+        for addr in addrs.to_socket_addrs()? {
+            let Some(port) = ENGINE.allocate_port(Some(addr.port())) else {
+                continue;
+            };
+            let group = WAITERS.alloc_group();
+            if ENGINE
+                .core
+                .lock()
+                .unwrap()
+                .listen(port, group, Self::BACKLOG)
+            {
+                return Ok(SmolTcpListener {
+                    local_addr: addr,
+                    port,
+                    group,
+                });
             }
+            WAITERS.free_group(group);
+            ENGINE.return_port(port);
         }
         Err(Error::new(
             ErrorKind::AddrNotAvailable,
@@ -161,133 +130,6 @@ impl SmolTcpListener {
         ))
     }
 
-    /// Build a listening socket on a port this listener already owns.
-    ///
-    /// `accept()` runs inside `ENGINE.blocking`, which holds the engine's core lock for the whole
-    /// closure, and the rebind there used to go through `do_bind` -> `each_addr` ->
-    /// `ENGINE.allocate_port`, i.e. four cross-compartment calls (a monitor lookup, a dynamic-gate
-    /// resolve, the net-srv gate, and the handle drop) *with the core lock held*. Every socket
-    /// operation in the compartment queues behind those, and a stall anywhere in that path becomes
-    /// a stall for the whole network stack. There is nothing to allocate anyway: net-srv already
-    /// counts this port against this client, so re-allocating it only bumped a refcount that the
-    /// single release on drop never brings back to zero.
-    fn listen_on_owned_port(port: u16) -> Result<Socket<'static>, Error> {
-        let mut sock = {
-            let rx_buffer = SocketBuffer::new(vec![0; RX_BUF_SIZE]);
-            let tx_buffer = SocketBuffer::new(vec![0; TX_BUF_SIZE]);
-            Socket::new(rx_buffer, tx_buffer)
-        };
-        sock.listen(port).map_err(|_| {
-            Error::new(
-                ErrorKind::AddrNotAvailable,
-                "failed to listen on owned port",
-            )
-        })?;
-        sock.set_timeout(Some(Self::LISTENER_HALF_OPEN_TIMEOUT));
-        Ok(sock)
-    }
-
-    /// Reap a handshake that starts and never finishes.
-    ///
-    /// A socket in SYN-RECEIVED is invisible to every other recovery path: `listener_socket_ready`
-    /// excludes it so it is never accepted, `accept()`'s repair branch only fires on `!is_open()`
-    /// and SYN-RECEIVED *is* open so it is never rebound, and smoltcp reaps it only via
-    /// `timed_out()`, which consults exactly this field. With `BACKLOG` of them pinned the listener
-    /// goes silently deaf -- no error, no log, just a port that stops answering.
-    ///
-    /// Costs nothing while idle, which is the reason it can be unconditional: `Socket::poll_at`
-    /// returns `PollAt::Ingress` when `tuple.is_none()` (a listening socket has no peer) and again
-    /// when `remote_last_ts.is_none()` (nothing ever received). A deadline therefore exists only
-    /// after a packet has arrived -- exactly the half-open case -- so eight idle listeners add no
-    /// timer and no wakeups.
-    ///
-    /// Generous rather than tight: a real handshake completes in milliseconds, and the only thing
-    /// this must beat is "forever". `remote_last_ts` refreshes on every received packet, so on an
-    /// *accepted* connection this same field would abort a healthy-but-idle stream -- which is why
-    /// `accept()` clears it before handing the socket over, and why that clear is load-bearing
-    /// rather than tidiness.
-    /// smoltcp's own `Duration`, not `core::time::Duration` -- `set_timeout` takes the former.
-    ///
-    /// Verified against the implementation rather than the doc comment: `set_timeout`'s docs
-    /// describe the established-connection case as requiring "data in the transmit buffer", but
-    /// `dispatch()` checks `timed_out()` unconditionally (tcp.rs:2389) and closes the socket. So
-    /// an accepted-but-idle stream really would be aborted if this were left set, and the clear in
-    /// `accept()` is required, not defensive.
-    const LISTENER_HALF_OPEN_TIMEOUT: smoltcp::time::Duration =
-        smoltcp::time::Duration::from_secs(10);
-
-    fn do_bind<A: ToSocketAddrs>(addrs: A) -> Result<(Socket<'static>, u16, SocketAddr), Error> {
-        let mut sock = {
-            let rx_buffer = SocketBuffer::new(vec![0; RX_BUF_SIZE]);
-            let tx_buffer = SocketBuffer::new(vec![0; TX_BUF_SIZE]);
-            Socket::new(rx_buffer, tx_buffer) // this is the listening socket
-        };
-        let (port, local_address) = Self::each_addr(addrs, &mut sock)?;
-        Ok((sock, port, local_address))
-    }
-
-    fn bind_once<A: ToSocketAddrs>(addrs: A, group: u64) -> Result<Listener, Error> {
-        let (sock, port, local_address) =
-            Self::do_bind(addrs).inspect_err(|e| tracing::debug!("do_bind: {e}"))?;
-        let handle = ENGINE.add_socket(sock, Some(group));
-        let tcp_listener = Listener {
-            socket_handle: handle,
-            port,
-            local_addr: local_address,
-        };
-        Ok(tcp_listener)
-    }
-    /* bind
-     * accepts: address(es)
-     * returns: a tcpsocket
-     * creates a tcpsocket and binds the address to that socket.
-     * if multiple addresses given, it will attempt to bind to each until successful
-
-        example arguments passed to bind:
-        "127.0.0.1:0"
-        SocketAddr::from(([127, 0, 0, 1], 443))
-        let addrs = [ SocketAddr::from(([127, 0, 0, 1], 80)),  SocketAddr::from(([127, 0, 0, 1], 443)), ];
-    */
-    const BACKLOG: usize = 8;
-    pub fn bind<A: ToSocketAddrs>(addrs: A) -> Result<SmolTcpListener, Error> {
-        let group = WAITERS.alloc_group();
-        let mut listeners = Vec::with_capacity(Self::BACKLOG);
-
-        for _ in 0..Self::BACKLOG {
-            match Self::bind_once(&addrs, group) {
-                Ok(listener) => listeners.push(listener),
-                Err(e) => {
-                    // Any listener already bound will free the group as its socket is released; if
-                    // none were, nothing else will.
-                    if listeners.is_empty() {
-                        WAITERS.free_group(group);
-                    }
-                    return Err(e);
-                }
-            }
-        }
-
-        let smoltcplistener = SmolTcpListener {
-            local_addr: listeners[0].local_addr,
-            port: listeners[0].port,
-            listeners: Mutex::new(listeners),
-            group,
-        };
-        // all listeners are now in the socket set and in the array within the SmolTcpListener
-        Ok(smoltcplistener) // return the first listener
-    }
-
-    // accept
-    // create a new socket for tcpstream
-    // ^^ creating a new one so that the user can call accept() on the previous one again
-    // return tcpstream
-    /* accept():
-     * parameters: -
-     * return: (SmolTcpStream, SocketAddr) upon success; Error upon failure
-     * takes the current listener and advances the socket's state (in terms of the smoltcp state
-     * machine)
-     */
-    // to think about: each socket must be pulled from the engine and checked for activeness.
     pub fn accept(
         &self,
         flags: IoFlags,
@@ -295,81 +137,18 @@ impl SmolTcpListener {
     ) -> Result<(SmolTcpStream, SocketAddr), Error> {
         tracing::debug!("accept: {}", self.local_addr);
         ENGINE.blocking(flags.contains(IoFlags::NONBLOCKING), timeout, |core| {
-            let mut listeners = self.listeners.lock().unwrap();
-
-            for listener in &mut *listeners {
-                let sock = core.get_mutable_socket(listener.socket_handle);
-                // Same predicate the engine publishes into the group's wait word, and for the same
-                // reason `can_read` uses it: a live check that disagrees with the word strands an
-                // edge-triggered consumer. It also keeps accept() from handing out a socket still
-                // in SYN-RECEIVED -- see `listener_socket_ready`.
-                if listener_socket_ready(sock) {
-                    let remote = sock.remote_endpoint().unwrap(); // the socket addr returned is that of the remote endpoint. ie. the client.
-                    let remote_addr = SocketAddr::from((remote.addr, remote.port));
-                    // creating another listener and swapping self's socket handle
-                    let sock = Self::listen_on_owned_port(self.port).inspect_err(|e| {
-                        tracing::warn!("failed to rebind new socket after accept: {e}");
-                        twizzler_abi::klog_println!(
-                            "failed to rebind new socket on {} after accept: {}",
-                            self.local_addr,
-                            e
-                        );
-                    })?;
-                    // The accepted socket leaves the accept queue and becomes a stream with a
-                    // readiness identity of its own; a freshly-bound listener takes its place in
-                    // the group. Both sides are then republished, which is what lets the group's
-                    // falling edge be recorded when this was the last pending connection.
-                    let accepted = listener.socket_handle;
-                    // Clear the half-open reaper before this stops being a listener. It fires on
-                    // `remote_last_ts + timeout`, and `remote_last_ts` refreshes on every packet
-                    // received -- so left in place it would abort an established connection that
-                    // is merely idle, which is a far worse failure than the one it prevents.
-                    core.get_mutable_socket(accepted).set_timeout(None);
-                    core.detach_from_group(accepted);
-                    let newhandle = core.add_socket(sock, Some(self.group));
-                    listener.socket_handle = newhandle;
-                    core.refresh_waiter(accepted);
-                    core.refresh_group(self.group);
-
-                    let stream = SmolTcpStream {
-                        inner: Arc::new(TcpStreamInner {
-                            socket_handle: accepted,
-                            port: self.port,
-                            is_ephemeral_port: false,
-                            rx_shutdown: AtomicBool::new(false),
-                        }),
-                    };
-                    return Ok((stream, remote_addr));
-                } else if !sock.is_open() {
-                    // Connection was reset?
-                    if let Ok(sock) = Self::listen_on_owned_port(self.port).inspect_err(|e| {
-                        tracing::warn!("failed to rebind socket after detecting reset: {e}");
-                        twizzler_abi::klog_println!(
-                            "failed to rebind socket on {} after detecting reset: {}",
-                            self.local_addr,
-                            e
-                        );
-                    }) {
-                        let dead = listener.socket_handle;
-                        if twizzler_net::diag_enabled("net") {
-                            twizzler_abi::klog_println!(
-                                "LISTENERREPAIR {:?} port={} state={:?}",
-                                dead,
-                                self.port,
-                                core.get_mutable_socket(dead).state()
-                            );
-                        }
-                        let newhandle = core.add_socket(sock, Some(self.group));
-                        listener.socket_handle = newhandle;
-                        // Retire the broken socket rather than orphaning it in the group:
-                        // listener_socket_ready is true for a closed socket, so leaving it in
-                        // would pin the group readable forever and spin every poller on it.
-                        // (retire_socket republishes the group itself.)
-                        core.retire_socket(dead);
-                    }
-                }
-            }
-            Err(Error::from(ErrorKind::WouldBlock))
+            let (socket_handle, remote) = core
+                .accept(self.port)
+                .ok_or(Error::from(ErrorKind::WouldBlock))?;
+            let stream = SmolTcpStream {
+                inner: Arc::new(TcpStreamInner {
+                    socket_handle,
+                    port: self.port,
+                    is_ephemeral_port: false,
+                    rx_shutdown: AtomicBool::new(false),
+                }),
+            };
+            Ok((stream, remote))
         })
     }
 }
@@ -595,10 +374,7 @@ impl SmolTcpStream {
             ENGINE.return_port(port);
             return Err(e);
         };
-        // Not a listener: a connecting socket's readiness is can_recv/can_send like any stream's.
-        // It used to be added as one purely to borrow poll()'s retire-on-first-connection path,
-        // which claimed the socket was *readable* on establishment as a side effect.
-        let handle = ENGINE.add_socket(sock, None);
+        let handle = ENGINE.add_socket(sock);
         // Built before the wait so that a failed connect drops it, which closes the socket and
         // returns the port.
         let smoltcpstream = SmolTcpStream {

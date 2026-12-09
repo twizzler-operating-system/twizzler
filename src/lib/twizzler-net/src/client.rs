@@ -116,6 +116,48 @@ impl NetClient {
         self.rx.pending_parts()
     }
 
+    /// Index in `pending_rx` of the frame `receive` hands out next, taking the next packet set
+    /// from the server once the current one is used up.
+    fn next_rx(&mut self) -> Option<usize> {
+        loop {
+            if let Some(idx) = self.pending_rx.0.iter().position(|x| *x != INVALID_PACKET) {
+                return Some(idx);
+            }
+            if let Some(pending_id) = self.pending_id.take() {
+                if self.rx.try_complete(pending_id, ClientRet {}) {
+                    self.comp_deferred = false;
+                } else {
+                    self.comp_deferred = true;
+                    // Keep the id and stop receiving. Completing is what returns the server's
+                    // packet slots, so we must not drop it, and we must not take a new message on
+                    // top of it -- but blocking for ring space here would hold the core mutex
+                    // indefinitely.
+                    self.pending_id = Some(pending_id);
+                    crate::note_pollq(&crate::POLLQ_COMP_DEFERRED, "client completion deferred");
+                    return None;
+                }
+            }
+            let (id, msg) = self.rx.recv_msg()?;
+            self.pending_id = Some(id);
+            match msg.kind {
+                ServerMsgKind::Tx(packet_set) => self.pending_rx = packet_set,
+            }
+        }
+    }
+
+    /// The frame the next `receive` will hand out, left queued.
+    pub fn peek_rx(&mut self) -> Option<&[u8]> {
+        let packet = self.pending_rx.0[self.next_rx()?];
+        Some(&self.rx.packet_mem_mut(packet)[..self.rx.packet_len(packet)])
+    }
+
+    /// Discard the frame `peek_rx` shows.
+    pub fn drop_rx(&mut self) {
+        if let Some(idx) = self.next_rx() {
+            self.pending_rx.0[idx] = INVALID_PACKET;
+        }
+    }
+
     pub fn has_rx_pending(&self) -> bool {
         self.rx.has_pending_msg() || self.pending_rx.0.iter().any(|p| *p != INVALID_PACKET)
     }
@@ -282,55 +324,30 @@ impl smoltcp::phy::Device for NetClient {
 
     fn receive(
         &mut self,
-        timestamp: smoltcp::time::Instant,
+        _timestamp: smoltcp::time::Instant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let idx = self.pending_rx.0.iter().position(|x| *x != INVALID_PACKET);
-        if let Some(idx) = idx {
-            // See the note in NetServer::receive: allocate tx before dequeuing rx, so an
-            // exhausted pool cannot silently drop an already-received frame.
-            let Some(tx) = self.tx.allocate_packet() else {
-                crate::note_pollq(&crate::POLLQ_TX_DROPPED, "client rx: tx pool exhausted");
-                return None;
-            };
-            let next = self.pending_rx.0[idx];
-            self.pending_rx.0[idx] = INVALID_PACKET;
-            self.tx.check_completions();
+        let idx = self.next_rx()?;
+        // See the note in NetServer::receive: allocate tx before dequeuing rx, so an
+        // exhausted pool cannot silently drop an already-received frame.
+        let Some(tx) = self.tx.allocate_packet() else {
+            crate::note_pollq(&crate::POLLQ_TX_DROPPED, "client rx: tx pool exhausted");
+            return None;
+        };
+        let next = self.pending_rx.0[idx];
+        self.pending_rx.0[idx] = INVALID_PACKET;
+        self.tx.check_completions();
 
-            return Some((
-                NetClientRxToken {
-                    nc: self,
-                    packet: next,
-                },
-                NetClientTxToken {
-                    nc: self,
-                    packet: tx,
-                    consumed: false,
-                },
-            ));
-        }
-
-        if let Some(pending_id) = self.pending_id.take() {
-            if self.rx.try_complete(pending_id, ClientRet {}) {
-                self.comp_deferred = false;
-            } else {
-                self.comp_deferred = true;
-                // Keep the id and stop receiving. Completing is what returns the server's packet
-                // slots, so we must not drop it, and we must not take a new message on top of it
-                // -- but blocking for ring space here would hold the core mutex indefinitely.
-                self.pending_id = Some(pending_id);
-                crate::note_pollq(&crate::POLLQ_COMP_DEFERRED, "client completion deferred");
-                return None;
-            }
-        }
-
-        let (id, msg) = self.rx.recv_msg()?;
-        self.pending_id = Some(id);
-        match msg.kind {
-            ServerMsgKind::Tx(packet_set) => {
-                self.pending_rx = packet_set;
-            }
-        }
-        self.receive(timestamp)
+        Some((
+            NetClientRxToken {
+                nc: self,
+                packet: next,
+            },
+            NetClientTxToken {
+                nc: self,
+                packet: tx,
+                consumed: false,
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
