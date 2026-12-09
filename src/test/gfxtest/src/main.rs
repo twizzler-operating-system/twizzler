@@ -69,7 +69,7 @@ fn hold(name: &str) {
 }
 
 /// `gfxtest pattern [x y w h]`: a window (full screen by default) showing a pattern that
-/// `screencheck.py` can check pixel for pixel.
+/// a host-side checker can check pixel for pixel.
 fn pattern(args: &[u32]) {
     let window = open(args, 0);
     let draw = |shift: u32| {
