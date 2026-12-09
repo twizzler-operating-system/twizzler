@@ -63,11 +63,9 @@ pub extern "C" fn __twz_rt_default_signal_action(sig: i32) {
 }
 
 /// A fault the monitor handed back (`RunComp::offer_fault`): run the program's handler for its
-/// signal, or the default action, ending the program with 128 + the signal.
-///
-/// A handler that returns resumes the faulting instruction; if that faults again at the same place
-/// the program ends rather than looping. One that leaves by `longjmp` gets the next fault too.
-/// A signal blocked or ignored is no handler, as for any synchronous fault on Linux.
+/// signal, or end the program with 128 + the signal. A handler that returns resumes the faulting
+/// instruction, and a second fault at the same place ends the program. Blocked or ignored counts as
+/// no handler, as on Linux.
 fn take_fault(frame: &mut UpcallFrame, info: &UpcallData) {
     #[thread_local]
     static RETURNED_AT: Cell<(usize, usize)> = Cell::new((0, 0));

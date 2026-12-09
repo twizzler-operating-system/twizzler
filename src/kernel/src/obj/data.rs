@@ -456,13 +456,10 @@ impl Object {
         Ok((pages, token))
     }
 
-    /// Pin the page-aligned range `[offset, offset + len)` and report the physical runs backing it,
-    /// in object order: at most `cap` of them, covering the returned number of bytes from `offset`.
-    ///
-    /// Holes are filled first. Volatile memory takes a large frame for every empty aligned region
-    /// wholly inside the range, when one is free. With [PinFlags::CONTIGUOUS] the range must come
-    /// out as one run. The pin belongs to security context `owner` until released by its token, or
-    /// until `owner` goes away.
+    /// Pin the page-aligned range `[offset, offset + len)`, filling holes first, and return up to
+    /// `cap` physical runs in object order, the bytes they cover, and the pin's token. With
+    /// [PinFlags::CONTIGUOUS] the range must be one run. The pin lasts until released or until
+    /// security context `owner` goes away.
     pub fn pin_range(
         self: &ObjectRef,
         offset: usize,
@@ -558,10 +555,8 @@ impl Object {
         Ok(pt)
     }
 
-    /// If no page of `[page, page + count)` is present, back it with zeroed frames carved from the
-    /// head of one level-1 frame, or with the whole frame as one large entry when the range is an
-    /// aligned level-1 region. A fully present range is left alone for [Object::pin] to judge;
-    /// a partly present one cannot be made contiguous without migrating, and is an error.
+    /// Back an empty `[page, page + count)` with contiguous zeroed frames from one level-1 frame.
+    /// A fully present range is left for the caller to judge; a partly present one is an error.
     fn populate_contiguous(
         self: &ObjectRef,
         page: PageNumber,

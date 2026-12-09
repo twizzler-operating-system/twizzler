@@ -435,10 +435,8 @@ pub fn start_tx_drain() {
     crate::thread::entry::start_new_kernel(Priority::USER, tx_deadline, 0, "console-tx-late");
 }
 
-/// Queues the bytes as one piece and returns, sending bursts first while the queue is full. The
-/// hardware sends its queue ahead of any kernel print, so nothing lands inside a userspace write;
-/// and the writer must not sleep here, or the pieces of a line it writes in several calls are
-/// separated by whoever runs meanwhile.
+/// Queues the bytes as one piece, sending bursts first while the queue is full. Must not sleep, or
+/// a line written in several calls is split by whoever runs meanwhile.
 pub fn write_bytes(
     target: KernelConsoleSource,
     slice: &[u8],

@@ -212,13 +212,8 @@ fn build_third_party<'a>(
         .collect()
 }
 
-/// Runs each bundle's `[[build]]` command, in the bundle directory.
-///
-/// The command gets `TWIZZLER_ROOT`, `TWIZZLER_TOOLCHAIN`, `TWIZZLER_SYSROOT`, `TWIZZLER_TRIPLE`,
-/// `TWIZZLER_PROFILE` and `TWIZZLER_OUT_DIR` (paths absolute), plus `TWIZZLER_MARCH`, the clang
-/// cpu-level flag for the target (empty where there is none), and leaves what `disk-files` names
-/// under the out dir. It runs on every build, so it has to be incremental itself. This goes
-/// after the userspace collection, which is what puts the current runtime in the sysroot.
+/// Runs each bundle's `[[build]]` command in the bundle directory (see `doc/src/CargoMetadata.md`).
+/// Called after the userspace collection, which puts the current runtime in the sysroot.
 fn run_external_builds(
     workspace: &Workspace,
     build_config: &crate::BuildConfig,

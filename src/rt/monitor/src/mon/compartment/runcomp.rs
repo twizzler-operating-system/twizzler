@@ -779,12 +779,10 @@ impl RunComp {
         self.set_flag(COMP_EXITED);
     }
 
-    /// Hand a fault back to the faulting thread, which is running this compartment's code, by
-    /// switching that kind of upcall to the thread's own entry: the fault recurs on resume and the
-    /// kernel delivers it there. The runtime switches it back before anything else, then runs
-    /// the program's handler or ends the program. Declined unless the runtime has published an
-    /// entry, the compartment is up and not exiting, and the stack has room for the kernel's frame
-    /// (it wants 1 MiB left, and when it refuses it drops the upcall, so the refault would spin).
+    /// Hand a fault back to the faulting thread by pointing that upcall kind at the thread's own
+    /// entry, so the fault recurs there on resume. Declined without a published entry, outside a
+    /// running compartment, or with under 1 MiB of stack (the kernel would drop the upcall and the
+    /// refault would spin).
     pub fn offer_fault(&self, frame: &UpcallFrame, info: &UpcallData) -> bool {
         // Safety: the config is mapped for the life of the compartment; this is an atomic load.
         let entry = unsafe { &*self.comp_config_ptr() }
