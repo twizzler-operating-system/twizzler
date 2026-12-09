@@ -35,7 +35,9 @@ use twizzler_abi::syscall::{
     sys_thread_sync, ThreadSync, ThreadSyncFlags, ThreadSyncReference, ThreadSyncSleep,
     ThreadSyncWake,
 };
-use twizzler_net::{net_alloc_port, net_release_port, NetClient, NetClientConfig};
+use twizzler_net::{
+    net_alloc_port, net_port_owner, net_release_port, NetClient, NetClientConfig,
+};
 use twizzler_rt_abi::bindings::{wait_kind, WAIT_READ, WAIT_WRITE};
 
 use super::smoltcp::{SocketBuffer, RX_BUF_SIZE, TX_BUF_SIZE};
@@ -46,6 +48,8 @@ pub struct Engine {
     notify: Arc<AtomicU64>,
     _polling_thread: JoinHandle<()>,
     nc_handle: Descriptor,
+    /// The address net-srv knows this client by.
+    nc_addr: std::net::IpAddr,
 }
 
 #[derive(Clone, Copy)]
@@ -1046,6 +1050,7 @@ impl Engine {
         let (iface, device) = get_twznet_device_and_interface();
 
         let nc_handle = device.info.handle;
+        let nc_addr = device.info.addr;
         let mut nic = IfaceSet::new(device);
         nic.insert_iface(iface);
 
@@ -1334,6 +1339,7 @@ impl Engine {
             notify,
             _polling_thread: thread.unwrap(),
             nc_handle,
+            nc_addr,
         }
     }
 
@@ -1344,6 +1350,12 @@ impl Engine {
 
     pub fn return_port(&self, port: u16) {
         let _ = net_release_port(self.nc_handle, port);
+    }
+
+    /// The address of the local process holding `port`, and whether it is this one.
+    pub fn port_owner(&self, port: u16) -> Option<(std::net::Ipv4Addr, bool)> {
+        let owner = net_port_owner(self.nc_handle, port).ok()?;
+        Some((owner, self.nc_addr == owner))
     }
 
     pub fn get_ephemeral_port(&self) -> Option<u16> {

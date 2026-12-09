@@ -344,6 +344,22 @@ impl SmolTcpStream {
         socket.can_send()
     }
 
+    /// Where a connection to `addr` is sent. A loopback address means whichever local process
+    /// holds the port, at that process's own address; this stack cannot connect to itself.
+    fn loopback_target(addr: SocketAddr) -> Result<SocketAddr, Error> {
+        if !matches!(addr.ip(), std::net::IpAddr::V4(ip) if ip.is_loopback()) {
+            return Ok(addr);
+        }
+        match ENGINE.port_owner(addr.port()) {
+            None => Err(ErrorKind::ConnectionRefused.into()),
+            Some((_, true)) => Err(Error::new(
+                ErrorKind::Unsupported,
+                "loopback connection to a port of this process",
+            )),
+            Some((owner, false)) => Ok((owner, addr.port()).into()),
+        }
+    }
+
     /* each_addr:
      * helper function for connect()
      * processes each address given to see whether it can implement ToSocketAddr, then tries to
@@ -359,6 +375,7 @@ impl SmolTcpStream {
     ) -> Result<(), Error> {
         let addrs = sock_addrs.to_socket_addrs()?;
         for addr in addrs {
+            let addr = Self::loopback_target(addr)?;
             if let Some(res) =
                 ENGINE.with_iface_for(addr, |iface| match s.connect(iface.context(), addr, port) {
                     Ok(_) => return Ok(()),

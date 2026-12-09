@@ -1236,3 +1236,70 @@ fn bind_to_a_foreign_address_fails() {
     TcpListener::bind((SELF_ADDR, 7734)).expect("bind our own address");
     TcpListener::bind("127.0.0.1:7735").expect("bind loopback");
 }
+
+// --- loopback --------------------------------------------------------------------------------
+
+/// A connection another process makes to a loopback address arrives here, at the process that
+/// holds the port. The listener is bound to loopback as well.
+#[test]
+fn loopback_connect_from_another_process_arrives() {
+    setup();
+    let listener = TcpListener::bind("127.0.0.1:7740").expect("bind");
+    let peer = spawn_peer("10.0.2.140", "connect-echo", "127.0.0.1:7740", "loopback");
+    let mut stream = accept_within(&listener, PEER_TIMEOUT, "loopback");
+    let mut buf = [0u8; 8];
+    stream.read_exact(&mut buf).expect("read");
+    assert_eq!(&buf, b"loopback");
+    stream.write_all(&buf).expect("write");
+    expect_peer_ok(peer, "connect-echo over loopback");
+}
+
+/// A connection to a loopback port is refused while no process holds the port, and reaches the
+/// process that does once there is one. The stream's peer address is that process's own.
+#[test]
+fn loopback_connect_finds_the_process_holding_the_port() {
+    use twizzler_rt_abi::{
+        error::{ResourceError, TwzError},
+        fd::{twz_rt_fd_open_socket_connect, ProtKind},
+    };
+    setup();
+    let target: std::net::SocketAddr = "127.0.0.1:7741".parse().unwrap();
+    let err = twz_rt_fd_open_socket_connect(target.into(), 0, ProtKind::Stream)
+        .expect_err("connected to a port nobody holds");
+    assert_eq!(err, TwzError::from(ResourceError::Refused));
+
+    let peer = spawn_peer("10.0.2.141", "serve-echo", "127.0.0.1:7741", "15000");
+    let deadline = Instant::now() + PEER_TIMEOUT;
+    let mut stream = loop {
+        match std::net::TcpStream::connect(target) {
+            Ok(stream) => break stream,
+            Err(e) => {
+                assert!(Instant::now() < deadline, "the peer never listened: {e}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+    assert_eq!(
+        stream.peer_addr().expect("peer address").to_string(),
+        "10.0.2.141:7741"
+    );
+    stream.write_all(b"loopback").expect("write");
+    let mut buf = [0u8; 8];
+    stream.read_exact(&mut buf).expect("read");
+    assert_eq!(&buf, b"loopback");
+    drop(stream);
+    expect_peer_ok(peer, "serve-echo on loopback");
+}
+
+/// A stack cannot connect to itself, so a loopback connection to a port this process holds fails
+/// at once instead of waiting for an answer that cannot come.
+#[test]
+fn loopback_connect_to_our_own_port_is_an_error() {
+    use twizzler_rt_abi::fd::{twz_rt_fd_open_socket_connect, ProtKind};
+    setup();
+    let _listener = TcpListener::bind("0.0.0.0:7742").expect("bind");
+    let target: std::net::SocketAddr = "127.0.0.1:7742".parse().unwrap();
+    let err = twz_rt_fd_open_socket_connect(target.into(), 0, ProtKind::Stream)
+        .expect_err("connected to ourselves");
+    assert_eq!(err, twizzler_rt_abi::error::TwzError::NOT_SUPPORTED);
+}
