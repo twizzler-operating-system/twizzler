@@ -1139,3 +1139,24 @@ fn burst_of_64_connections_is_served() {
 fn burst_of_200_connections_is_served() {
     serve_burst(7722, "10.0.2.122", 200);
 }
+
+// --- non-blocking accept, release of ports and sockets ------------------------------------------
+
+/// accept() on a non-blocking listener with nothing pending returns at once. The read timeout
+/// bounds the call if the flag is ignored.
+#[test]
+fn nonblocking_accept_does_not_wait() {
+    setup();
+    let listener = TcpListener::bind("0.0.0.0:7730").expect("bind");
+    twz_rt_fd_set_config(listener.as_raw_fd(), IO_REGISTER_READTIMEOUT, 5000u64).expect("set");
+    listener.set_nonblocking(true).expect("set_nonblocking");
+    let start = Instant::now();
+    listener
+        .accept()
+        .expect_err("accepted a connection nobody made");
+    let waited = start.elapsed();
+    assert!(
+        waited < Duration::from_millis(2500),
+        "accept waited {waited:?}"
+    );
+}

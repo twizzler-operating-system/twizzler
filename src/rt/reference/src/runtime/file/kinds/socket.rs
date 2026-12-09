@@ -120,11 +120,11 @@ impl SocketKind {
             .map_err(Into::into)
     }
 
-    pub fn accept(&self) -> Result<Self> {
+    pub fn accept(&self, flags: IoFlags) -> Result<Self> {
         tracing::debug!("Accepting on socket");
         let r = match &self.sock {
             Sock::TcpListener(listener) => listener
-                .accept(IoFlags::empty(), self.timeout(false))
+                .accept(flags, self.timeout(false))
                 .map(|stream| Sock::TcpStream(Arc::new(stream.0)).into())
                 .map_err(Into::into),
             _ => Err(TwzError::NOT_SUPPORTED),

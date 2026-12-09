@@ -9,6 +9,7 @@ use twizzler_rt_abi::{
     bindings::{open_info, prot_kind_ProtKind_Stream},
     error::NamingError,
     fd::{OpenKind, RawFd, SocketAddress},
+    io::IoFlags,
     object::MapFlags,
     Result,
 };
@@ -300,7 +301,8 @@ pub fn open(
                 return Err(ErrorKind::InvalidInput.into());
             };
 
-            let file = fd.file.clone();
+            let (file, flags) = fd.io_parts();
+            let flags = IoFlags::from_bits_truncate(flags);
             let downcast = file.as_socket();
             let Some(socket) = downcast else {
                 tracing::warn!("tried to accept on a non-socket fd");
@@ -309,9 +311,7 @@ pub fn open(
             };
             drop(binding);
 
-            Some(Arc::new(SocketKind::accept(&socket).inspect_err(|e| {
-                twizzler_abi::klog_println!("SocketAccept: SocketKind::accept failed: {}", e);
-            })?))
+            Some(Arc::new(SocketKind::accept(&socket, flags)?))
         }
         OpenKind::KernelConsole => Some(Arc::new(KernelConsoleFile::new())),
         OpenKind::Kqueue => Some(Arc::new(super::KqueueFile::new())),
