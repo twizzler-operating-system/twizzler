@@ -17,7 +17,8 @@ pub use smoltcp::{dns, SmolTcpListener, SmolTcpStream};
 use twizzler_abi::syscall::{ThreadSyncFlags, ThreadSyncOp, ThreadSyncReference, ThreadSyncSleep};
 use twizzler_rt_abi::{
     bindings::{
-        option_duration, wait_kind, IO_REGISTER_ADDR, IO_REGISTER_PEER, IO_REGISTER_READTIMEOUT,
+        option_duration, wait_kind, IO_REGISTER_ADDR, IO_REGISTER_BACKLOG, IO_REGISTER_PEER,
+        IO_REGISTER_READTIMEOUT,
         IO_REGISTER_SOCKET_FLAGS, IO_REGISTER_WRITETIMEOUT, WAIT_READ, WAIT_WRITE,
     },
     fd::{FdFlags, SocketAddress},
@@ -290,6 +291,13 @@ impl Fd for SocketKind {
 
         match reg {
             x if x == IO_REGISTER_SOCKET_FLAGS => self.set_socket_flags(read_data(val, val_len)?),
+            x if x == IO_REGISTER_BACKLOG => match &self.sock {
+                Sock::TcpListener(listener) => {
+                    listener.set_backlog(read_data::<u32>(val, val_len)? as usize);
+                    Ok(())
+                }
+                _ => Err(TwzError::INVALID_ARGUMENT),
+            },
             x if x == IO_REGISTER_READTIMEOUT || x == IO_REGISTER_WRITETIMEOUT => {
                 // Rust's std writes milliseconds as a u64, the C library an option_duration.
                 let dur = if val_len == size_of::<u64>() {

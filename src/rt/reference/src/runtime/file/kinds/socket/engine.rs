@@ -1571,6 +1571,12 @@ impl Core {
         true
     }
 
+    pub fn set_backlog(&mut self, port: u16, limit: usize) {
+        if let Some(listener) = self.listeners.get_mut(&port) {
+            listener.limit = limit;
+        }
+    }
+
     /// Stop listening on `port`, resetting the connections nobody accepted, and free its group.
     pub fn unlisten(&mut self, port: u16) {
         let Some(listener) = self.listeners.remove(&port) else {

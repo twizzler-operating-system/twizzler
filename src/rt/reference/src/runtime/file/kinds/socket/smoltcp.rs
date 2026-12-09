@@ -61,8 +61,12 @@ impl Drop for SmolTcpListener {
 
 impl SmolTcpListener {
     /// Connections that may wait to be accepted before further SYNs are dropped.
-    // TODO: take this from listen() once there is a register to carry it.
     const BACKLOG: usize = 128;
+
+    /// The limit counts half-open connections too, so a small listen() backlog only raises it.
+    pub fn set_backlog(&self, limit: usize) {
+        ENGINE.core.lock().unwrap().set_backlog(self.port, limit.max(Self::BACKLOG));
+    }
 
     pub fn flags(&self) -> u32 {
         0
