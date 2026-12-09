@@ -269,8 +269,9 @@ pub fn kaction(cmd: KactionCmd, id: Option<ObjID>, arg: u64, arg2: u64) -> Resul
                 } else {
                     CacheType::WriteBack
                 };
-                // A longer range is cut short.
-                let end = start.offset((end - start).min(MAP_PHYS_MAX)).unwrap();
+                if end - start > MAP_PHYS_MAX {
+                    return Err(TwzError::INVALID_ARGUMENT);
+                }
                 obj.map_phys(obj_start as usize, start, end, ct, false)?;
                 Ok(KactionValue::U64(0))
             }
