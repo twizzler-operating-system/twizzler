@@ -449,28 +449,39 @@ impl SmolTcpStream {
             .refresh_waiter(self.inner.socket_handle);
         WAITERS.down_waitpoint(WaitKey::Sock(self.inner.socket_handle), kind)
     }
-    /* read():
-     * parameters - reference to where the data should be placed upon reading
-     * return - number of bytes read upon success; error upon error
-     * loads the data read into the buffer given
-     * if shutdown(Shutdown::Read) has been called, all reads will return Ok(0)
-     */
+    /// With `IoFlags::WAITALL` a blocking read returns only once `buf` is full, at EOF, or on an
+    /// error (which is swallowed if some bytes were already taken). `IoFlags::PEEK` leaves the
+    /// data queued and takes precedence.
     pub fn read(&self, buf: &mut [u8], flags: IoFlags) -> Result<usize, Error> {
-        let engine = &ENGINE;
-        engine.blocking(flags.contains(IoFlags::NONBLOCKING), |core| {
+        let non_block = flags.contains(IoFlags::NONBLOCKING);
+        let peek = flags.contains(IoFlags::PEEK);
+        let wait_all = flags.contains(IoFlags::WAITALL) && !peek && !non_block;
+        let mut done = 0;
+        let res = ENGINE.blocking(non_block, |core| {
             let socket = core.get_mutable_socket(self.inner.socket_handle);
             if socket.can_recv() {
-                let n = socket.recv_slice(buf).unwrap();
+                if peek {
+                    return Ok(socket.peek_slice(buf).unwrap());
+                }
+                done += socket.recv_slice(&mut buf[done..]).unwrap();
                 // This read may have drained the socket; publish that before anyone waits on it.
                 core.refresh_waiter(self.inner.socket_handle);
-                Ok(n)
-            } else if stream_socket_ready(socket, self.inner.rx_shutdown.load(Ordering::SeqCst)) {
+                if !wait_all || done == buf.len() {
+                    return Ok(done);
+                }
+            }
+            let socket = core.get_mutable_socket(self.inner.socket_handle);
+            if stream_socket_ready(socket, self.inner.rx_shutdown.load(Ordering::SeqCst)) {
                 self.inner.rx_shutdown.store(true, Ordering::SeqCst);
-                Ok(0)
+                Ok(done)
             } else {
                 Err(ErrorKind::WouldBlock.into())
             }
-        })
+        });
+        if done > 0 {
+            return Ok(done);
+        }
+        res
     }
 }
 
@@ -783,7 +794,13 @@ impl UdpSocket {
                 // `write_to`, where `can_send()` likewise cannot promise the payload fits.
                 // Auditing these four sites by pattern gives the right answer for the two TCP
                 // ones and the wrong answer for the two UDP ones.
-                let r = match socket.recv() {
+                let peek = flags.contains(IoFlags::PEEK);
+                let res = if peek {
+                    socket.peek().map(|(payload, meta)| (payload, *meta))
+                } else {
+                    socket.recv()
+                };
+                let r = match res {
                     Ok((payload, meta)) => {
                         let n_ok = UDP_RECV_OK.fetch_add(1, Ordering::Relaxed) + 1;
                         // Age of the last read-readiness rising edge at the moment the app's

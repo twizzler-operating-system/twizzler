@@ -851,3 +851,106 @@ fn udp_round_trip_replies_to_sender() {
     assert!(answered > 0, "peer exited before any ping arrived");
     assert!(status.success(), "udp-echo peer failed");
 }
+
+// --- receive flags ---------------------------------------------------------------------------
+
+/// A peek returns the queued bytes without consuming them or the socket's readability, and at end
+/// of stream it returns 0 like a read.
+#[test]
+fn peek_leaves_stream_data_queued() {
+    setup();
+    let listener = TcpListener::bind("0.0.0.0:7715").expect("bind");
+    let peer = spawn_peer(
+        "10.0.2.115",
+        "connect-drop",
+        "10.0.2.100:7715",
+        &LINGER_MS.to_string(),
+    );
+    let mut stream = accept_within(&listener, PEER_TIMEOUT, "peek");
+
+    let kq = register(stream.as_raw_fd(), EVFILT_READ, false);
+    assert!(wait_ready(kq, PEER_TIMEOUT), "no data to peek at");
+    let mut peeked = [0u8; 3];
+    assert_eq!(stream.peek(&mut peeked).expect("peek"), 3);
+    assert_eq!(&peeked, b"bye");
+    let mut short = [0u8; 2];
+    assert_eq!(stream.peek(&mut short).expect("short peek"), 2);
+    assert_eq!(&short, b"by");
+    assert!(
+        wait_ready(kq, Duration::from_millis(500)),
+        "a peek consumed the readiness"
+    );
+
+    let mut buf = [0u8; 3];
+    stream.read_exact(&mut buf).expect("read");
+    assert_eq!(buf, peeked);
+
+    assert_eq!(stream.peek(&mut buf).expect("peek at EOF"), 0);
+    assert_eq!(stream.read(&mut buf).expect("read at EOF"), 0);
+    twizzler_rt_abi::fd::twz_rt_fd_close(kq);
+    expect_peer_ok(peer, "connect-drop");
+}
+
+/// How many 100-byte segments the `connect-trickle` peer sends.
+const TRICKLE_PIECES: usize = 6;
+
+/// A wait-all read spans segments: it returns only once the buffer is full or the stream ends.
+#[test]
+fn waitall_read_spans_segments() {
+    setup();
+    let listener = TcpListener::bind("0.0.0.0:7716").expect("bind");
+    let peer = spawn_peer(
+        "10.0.2.116",
+        "connect-trickle",
+        "10.0.2.100:7716",
+        &TRICKLE_PIECES.to_string(),
+    );
+    let stream = accept_within(&listener, PEER_TIMEOUT, "wait-all");
+    let fd = stream.as_raw_fd();
+    let total = TRICKLE_PIECES * 100;
+
+    // All but the last 50 bytes in one call, then a request the stream ends inside of.
+    let mut buf = vec![0u8; total + 50];
+    let mut ctx = IoCtx::new(None, IoFlags::WAITALL, None);
+    let n = twz_rt_fd_pread(fd, &mut buf[..total - 50], &mut ctx).expect("wait-all read");
+    assert_eq!(
+        n,
+        total - 50,
+        "wait-all read returned before its buffer was full"
+    );
+    let mut ctx = IoCtx::new(None, IoFlags::WAITALL, None);
+    let n = twz_rt_fd_pread(fd, &mut buf[total - 50..], &mut ctx).expect("wait-all read to EOF");
+    assert_eq!(n, 50, "wait-all read did not stop at end of stream");
+    assert!(
+        (0..total).all(|i| buf[i] == bulk_byte(i)),
+        "pattern mismatch"
+    );
+    expect_peer_ok(peer, "connect-trickle");
+}
+
+/// A datagram peeked at is still there, whole, for the receive that follows.
+#[test]
+fn udp_peek_leaves_the_datagram() {
+    setup();
+    let sock = UdpSocket::bind("10.0.2.100:7717").expect("bind");
+    let kq = register(sock.as_raw_fd(), EVFILT_READ, false);
+    let peer = spawn_peer(
+        "10.0.2.117",
+        "udp-send",
+        "10.0.2.100:7717",
+        &UDP_SEND_COUNT.to_string(),
+    );
+    if !wait_ready(kq, PEER_TIMEOUT) {
+        diagnose_udp_timeout(&sock, peer);
+    }
+    let (mut peeked, mut buf) = ([0u8; 64], [0u8; 64]);
+    let (pn, pfrom) = sock.peek_from(&mut peeked).expect("peek_from");
+    assert!(
+        wait_ready(kq, Duration::from_millis(500)),
+        "a peek consumed the readiness"
+    );
+    let (n, from) = sock.recv_from(&mut buf).expect("recv_from");
+    assert_eq!((&peeked[..pn], pfrom), (&buf[..n], from));
+    expect_peer_ok(peer, "udp-send");
+    twizzler_rt_abi::fd::twz_rt_fd_close(kq);
+}
