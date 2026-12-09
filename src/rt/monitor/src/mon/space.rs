@@ -234,6 +234,7 @@ impl Space {
             );
             if let Err(e) = res {
                 for slot in base..base + infos.len() {
+                    // A slot that fails to unmap stays allocated.
                     if slot < base + i
                         && sys_object_unmap(None, slot, UnmapFlags::empty())
                             .inspect_err(|e| tracing::warn!("failed to unmap slot {}: {}", slot, e))

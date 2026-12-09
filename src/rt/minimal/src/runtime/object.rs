@@ -92,10 +92,13 @@ impl MinimalRuntime {
         for (i, (id, flags)) in objs.iter().enumerate() {
             if let Err(e) = sys_object_map(None, *id, base + i, (*flags).into(), (*flags).into()) {
                 for slot in base..base + objs.len() {
-                    if slot >= base + i || sys_object_unmap(None, slot, UnmapFlags::empty()).is_ok()
+                    // A slot that fails to unmap stays allocated.
+                    if slot < base + i
+                        && sys_object_unmap(None, slot, UnmapFlags::empty()).is_err()
                     {
-                        slot::global_release(slot);
+                        continue;
                     }
+                    slot::global_release(slot);
                 }
                 return Err(e);
             }
