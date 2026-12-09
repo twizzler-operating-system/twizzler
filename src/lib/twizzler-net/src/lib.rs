@@ -8,7 +8,7 @@ mod server;
 
 pub use client::{
     NetClient, NetClientConfig, NetClientOpenInfo, NetClientRxToken, NetClientTxToken,
-    net_alloc_port, net_release_port,
+    net_alloc_port, net_port_owner, net_release_port,
 };
 pub use server::{NetServer, NetServerRxToken, NetServerTxToken};
 // Re-exported for the engine's POLLPROBE line: this compartment's own copy of the ring-wake
@@ -164,3 +164,6 @@ fn twz_net_alloc_port(
 
 #[secgate::gatecall]
 fn twz_net_release_port(handle: secgate::util::Descriptor, port: u16) -> Result<(), TwzError> {}
+
+#[secgate::gatecall]
+fn twz_net_port_owner(handle: secgate::util::Descriptor, port: u16) -> Result<u32, TwzError> {}

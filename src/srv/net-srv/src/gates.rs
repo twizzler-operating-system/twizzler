@@ -129,6 +129,28 @@ fn twz_net_release_port(desc: secgate::util::Descriptor, port: u16) -> Result<()
     }
 }
 
+/// The IPv4 address, as its bits, of the client holding `port`: where a connection to that port
+/// on a loopback address has to go.
+#[secgate::entry(lib = "twizzler-net")]
+fn twz_net_port_owner(desc: secgate::util::Descriptor, port: u16) -> Result<u32> {
+    let handles = NETINFO
+        .get()
+        .ok_or(TwzError::NOT_SUPPORTED)?
+        .handles
+        .lock()
+        .unwrap();
+    let info = secgate::get_caller().ok_or(TwzError::INVALID_ARGUMENT)?;
+    let caller = info.source_context().ok_or(TwzError::INVALID_ARGUMENT)?;
+    handles
+        .lookup(caller, desc)
+        .ok_or(TwzError::INVALID_ARGUMENT)?;
+    let owner = handles
+        .handles()
+        .find(|(_, _, client)| client.ports.lock().unwrap().contains_key(&port))
+        .map(|(_, _, client)| u32::from_be_bytes(client.addr.ipv4()));
+    owner.ok_or(TwzError::NOT_FOUND)
+}
+
 #[secgate::entry(lib = "twizzler-net")]
 fn twz_net_drop_client(desc: secgate::util::Descriptor) -> Result<()> {
     let mut handles = NETINFO

@@ -181,6 +181,13 @@ pub fn net_alloc_port(desc: Descriptor, port: Option<u16>) -> Result<u16, TwzErr
     (gate)(desc, port)
 }
 
+/// The address of the local client holding `port`, if one does.
+pub fn net_port_owner(desc: Descriptor, port: u16) -> Result<std::net::Ipv4Addr, TwzError> {
+    let comp = CompartmentHandle::lookup("net")?;
+    let gate = unsafe { comp.dynamic_gate::<_, u32>("twz_net_port_owner") }?;
+    (gate)(desc, port).map(std::net::Ipv4Addr::from_bits)
+}
+
 pub fn net_release_port(desc: Descriptor, port: u16) -> Result<(), TwzError> {
     // The thread id is the link the wedge hunt was missing: a transcript's unmatched `()` names the
     // stuck call, and the kernel's wait table names every thread's sleep word -- but nothing tied
