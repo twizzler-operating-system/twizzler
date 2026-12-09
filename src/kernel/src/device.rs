@@ -49,6 +49,14 @@ struct Mmio {
 }
 
 impl Mmio {
+    fn mmio_info(&self) -> MmioInfo {
+        MmioInfo {
+            length: self.length as u64,
+            cache_type: self.ct,
+            info: self.info,
+        }
+    }
+
     fn chunk_len(&self, idx: usize) -> usize {
         ((self.end - self.start) - idx * MAX_SIZE).min(MAX_SIZE)
     }
@@ -378,16 +386,7 @@ impl Device {
             length: (end - start) as u64,
             first_chunk: inner.mmio.iter().map(|m| m.chunks.len() as u64).sum(),
         };
-        let mmio_info = MmioInfo {
-            length: length as u64,
-            cache_type: ct,
-            info,
-        };
-        obj.write_base(&mmio_info).unwrap();
-        obj.write_at(&region, NULLPAGE_SIZE + size_of::<MmioInfo>())
-            .unwrap();
-        crate::obj::register_object(obj.clone());
-        inner.mmio.push(Mmio {
+        let mmio = Mmio {
             info,
             start,
             end,
@@ -395,7 +394,12 @@ impl Device {
             obj: obj.clone(),
             length,
             chunks,
-        });
+        };
+        obj.write_base(&mmio.mmio_info()).unwrap();
+        obj.write_at(&region, NULLPAGE_SIZE + size_of::<MmioInfo>())
+            .unwrap();
+        crate::obj::register_object(obj.clone());
+        inner.mmio.push(mmio);
         inner.sub_objects.push((SubObjectType::Mmio, obj));
     }
 
@@ -414,11 +418,7 @@ impl Device {
             }
         }
         m.ct = ct;
-        m.obj.write_base(&MmioInfo {
-            length: m.length as u64,
-            cache_type: ct,
-            info,
-        })
+        m.obj.write_base(&m.mmio_info())
     }
 
     pub fn add_child(&self, child: DeviceRef) {
