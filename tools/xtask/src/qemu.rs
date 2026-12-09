@@ -1004,33 +1004,22 @@ pub(crate) fn do_start_qemu(mut cli: QemuOptions) -> anyhow::Result<()> {
         std::process::exit(34);
     }
 
-    if exit_status.success() {
+    let passed = exit_status.success() || outcome.guest_code == Some(0);
+    if !exit_status.success() && (cli.tests || cli.benches || cli.bench.is_some()) {
+        if !passed {
+            eprintln!("qemu reports tests failed");
+            std::process::exit(33);
+        }
+        eprintln!("qemu reports tests passed");
+    }
+    if passed {
         if cli.repeat {
             return do_start_qemu(cli);
         }
-        Ok(())
-    } else {
-        if cli.tests || cli.benches || cli.bench.is_some() {
-            if exit_status.code().unwrap() == 1 {
-                eprintln!("qemu reports tests passed");
-                if cli.repeat {
-                    return do_start_qemu(cli);
-                }
-                std::process::exit(0);
-            } else {
-                eprintln!("qemu reports tests failed");
-                std::process::exit(33);
-            }
-        }
-        match outcome.guest_code {
-            Some(0) => {
-                if cli.repeat {
-                    return do_start_qemu(cli);
-                }
-                Ok(())
-            }
-            Some(code) => anyhow::bail!("guest shut down with code {code}"),
-            None => anyhow::bail!("qemu return with error"),
-        }
+        return Ok(());
+    }
+    match outcome.guest_code {
+        Some(code) => anyhow::bail!("guest shut down with code {code}"),
+        None => anyhow::bail!("qemu return with error"),
     }
 }
