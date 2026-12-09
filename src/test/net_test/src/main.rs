@@ -1188,3 +1188,26 @@ fn dropped_listener_gives_its_port_back() {
         "the port of a dropped listener stayed taken"
     );
 }
+
+/// How long the peer of the test below waits to be reset before it reports failure.
+const RESET_HOLD_MS: u64 = 8000;
+
+/// Dropping a listener resets the connections nobody accepted; the peer must see that rather than
+/// a connection that stays open.
+#[test]
+fn dropping_a_listener_resets_what_it_never_accepted() {
+    setup();
+    let listener = TcpListener::bind("0.0.0.0:7733").expect("bind");
+    let peer = spawn_peer(
+        "10.0.2.135",
+        "connect-idle",
+        "10.0.2.100:7733",
+        &RESET_HOLD_MS.to_string(),
+    );
+    let kq = register(listener.as_raw_fd(), EVFILT_READ, false);
+    let ready = wait_ready(kq, PEER_TIMEOUT);
+    twizzler_rt_abi::fd::twz_rt_fd_close(kq);
+    assert!(ready, "the peer never connected");
+    drop(listener);
+    expect_peer_ok(peer, "connect-idle against a dropped listener");
+}

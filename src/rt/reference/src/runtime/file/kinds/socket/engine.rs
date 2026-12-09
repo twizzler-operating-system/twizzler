@@ -143,7 +143,11 @@ static TRACKING_LEN: AtomicUsize = AtomicUsize::new(0);
 pub(crate) struct Core {
     socketset: SocketSet<'static>,
     ifaceset: Vec<IfaceSet>,
-    tracking: Vec<(SocketHandle, u16, SockKind)>,
+    /// Dropped sockets waiting to close: handle, port to return, kind, and `polls` when queued.
+    tracking: Vec<(SocketHandle, u16, SockKind, u64)>,
+    /// Poll passes so far. A tracked socket is released only after a later one, so that what its
+    /// close queued (a FIN, a RST) has had an egress pass.
+    polls: u64,
     /// Reused readiness-aggregation scratch for `poll` — it ran on every productive pass with a
     /// fresh alloc. Taken/returned around the borrow of `socketset`.
     agg_scratch: HashMap<WaitKey, (bool, bool)>,
@@ -1081,7 +1085,8 @@ impl Engine {
                             // get_mutable_socket would panic on it.
                             let gone = !core.live.contains(&item.0);
                             let is_closed = gone
-                                || match item.2 {
+                                || core.polls != item.3
+                                    && match item.2 {
                                     SockKind::Tcp => {
                                         core.get_mutable_socket(item.0).state() == State::Closed
                                     }
@@ -1145,7 +1150,6 @@ impl Engine {
                     // was simply the last thing the previous poll wrote. A stale reading that looks
                     // current is the defect this whole probe exists to avoid.
                     POLL_SUB.store(1, Ordering::Relaxed);
-                    check_tracking();
                     POLL_PHASE.store(2, Ordering::Relaxed);
                     let __t_held = std::time::Instant::now();
                     let time = {
@@ -1199,6 +1203,7 @@ impl Engine {
                         time
                     };
                     core_held_note(0, __t_held.elapsed());
+                    check_tracking();
 
                     POLL_PHASE.store(4, Ordering::Relaxed);
                     let __t_held2 = std::time::Instant::now();
@@ -1501,11 +1506,9 @@ impl Engine {
 
     pub fn track(&self, handle: SocketHandle, port: u16, is_ephem: bool, kind: SockKind) {
         let port = if is_ephem { port } else { 0 };
-        self.core
-            .lock()
-            .unwrap()
-            .tracking
-            .push((handle, port, kind));
+        let mut core = self.core.lock().unwrap();
+        let polls = core.polls;
+        core.tracking.push((handle, port, kind, polls));
         TRACKING_LEN.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1525,6 +1528,7 @@ impl Core {
             socketset,
             ifaceset,
             tracking: Vec::new(),
+            polls: 0,
             agg_scratch: HashMap::new(),
             groups: HashMap::new(),
             listeners: HashMap::new(),
@@ -1656,7 +1660,7 @@ impl Core {
         if let Some(group) = self.groups.remove(&handle) {
             self.refresh_group(group);
         }
-        self.tracking.push((handle, 0, SockKind::Tcp));
+        self.tracking.push((handle, 0, SockKind::Tcp, self.polls));
         TRACKING_LEN.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -1856,6 +1860,7 @@ impl Core {
 
     fn poll(&mut self, waiter: &Condvar) -> bool {
         ENGINE_POLLS.fetch_add(1, Ordering::Relaxed);
+        self.polls += 1;
         POLL_SUB.store(10, Ordering::Relaxed);
         let mut res = false;
         let Self {
