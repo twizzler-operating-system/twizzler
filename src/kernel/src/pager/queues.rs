@@ -403,6 +403,7 @@ fn pager_compl_handle_page_data(
                     pa,
                     pa.offset(PageNumber::PAGE_SIZE).unwrap(),
                     CacheType::WriteBack,
+                    false,
                 )
                 .unwrap();
             installed += 1;

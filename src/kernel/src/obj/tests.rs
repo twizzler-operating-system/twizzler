@@ -695,6 +695,7 @@ fn set_cache_type_of_phys_mapping() {
         phys,
         phys.offset(len).unwrap(),
         CacheType::MemoryMappedIO,
+        false,
     )
     .unwrap();
     // Decodes as Uncacheable on x86, MemoryMappedIO on aarch64.
@@ -723,6 +724,7 @@ fn set_cache_type_of_phys_mapping() {
         phys,
         phys.offset(len).unwrap(),
         CacheType::MemoryMappedIO,
+        false,
     )
     .unwrap();
     let before = cache_types(&obj, region, len);
@@ -739,6 +741,7 @@ fn set_cache_type_of_phys_mapping() {
         phys,
         phys.offset(len).unwrap(),
         CacheType::WriteCombining,
+        true,
     )
     .unwrap();
     assert_eq!(
@@ -956,6 +959,7 @@ fn pin_range_over_a_phys_mapping() {
         phys,
         phys.offset(2 * LARGE).unwrap(),
         CacheType::MemoryMappedIO,
+        false,
     )
     .unwrap();
     let (extents, covered, _) = obj
@@ -972,11 +976,12 @@ fn pin_range_over_a_phys_mapping() {
 
     let obj = create_blank_object();
     let offset = twizzler_abi::device::MMIO_OFFSET;
-    obj.map_phys_small(
+    obj.map_phys(
         offset,
         phys,
         phys.offset(4 * PAGE).unwrap(),
         CacheType::MemoryMappedIO,
+        true,
     )
     .unwrap();
     let (pages, _) = obj
@@ -1086,13 +1091,15 @@ fn eviction_skips_pinned_and_physical_entries() {
         phys,
         phys.offset(LARGE).unwrap(),
         CacheType::WriteBack,
+        false,
     )
     .unwrap();
-    obj.map_phys_small(
+    obj.map_phys(
         2 * LARGE,
         phys,
         phys.offset(4 * PAGE).unwrap(),
         CacheType::WriteBack,
+        true,
     )
     .unwrap();
     let before = entries(&obj, LARGE, 2 * LARGE);
@@ -1137,11 +1144,12 @@ fn phys_mapping_over_absent_meta_page() {
     let obj = Object::new_kernel_no_meta();
     assert!(obj.read_meta().is_none());
     assert_eq!(obj.check_id(), (true, Protections::all()));
-    obj.map_phys_small(
+    obj.map_phys(
         MAX_SIZE - len,
         phys,
         phys.offset(len).unwrap(),
         CacheType::MemoryMappedIO,
+        true,
     )
     .unwrap();
     let meta = PageNumber::meta_page().as_byte_offset();

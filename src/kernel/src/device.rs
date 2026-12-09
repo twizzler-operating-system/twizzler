@@ -34,6 +34,10 @@ pub struct DeviceInner {
     children: Vec<DeviceRef>,
 }
 
+/// The most physical memory mapped into one object at once; the rest of a longer mmio region is
+/// reached through its chunks.
+const MAP_PHYS_MAX: usize = 512 * 1024 * 1024;
+
 /// An mmio region; the copy of this in its sub-object is user-writable.
 struct Mmio {
     info: u64,
@@ -67,7 +71,7 @@ impl Mmio {
         let end = start.offset(self.chunk_len(idx)).unwrap();
         let (obj, mapped) = &mut self.chunks[idx];
         if !*mapped {
-            obj.map_phys_small(0, start, end, self.ct)?;
+            obj.map_phys(0, start, end, self.ct, true)?;
             *mapped = true;
         }
         Ok(obj.id())
@@ -265,7 +269,9 @@ pub fn kaction(cmd: KactionCmd, id: Option<ObjID>, arg: u64, arg2: u64) -> Resul
                 } else {
                     CacheType::WriteBack
                 };
-                obj.map_phys(obj_start as usize, start, end, ct)?;
+                // A longer range is cut short.
+                let end = start.offset((end - start).min(MAP_PHYS_MAX)).unwrap();
+                obj.map_phys(obj_start as usize, start, end, ct, false)?;
                 Ok(KactionValue::U64(0))
             }
         },
@@ -370,7 +376,15 @@ impl Device {
             end,
             (end - start) / (1024 * 1024)
         );
-        let length = obj.map_phys(MMIO_OFFSET, start, end, ct).unwrap();
+        let length = (end - start).min(MAP_PHYS_MAX);
+        obj.map_phys(
+            MMIO_OFFSET,
+            start,
+            start.offset(length).unwrap(),
+            ct,
+            ct == CacheType::WriteCombining,
+        )
+        .unwrap();
         let chunks = match length < end - start {
             true => (0..(end - start).div_ceil(MAX_SIZE))
                 .map(|_| {

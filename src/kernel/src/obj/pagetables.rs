@@ -1560,42 +1560,20 @@ impl ObjectPageTable {
 }
 
 impl Object {
-    /// Returns the length mapped, which may be shorter than the range asked for.
+    /// `small` maps the range with last-level entries only, which write-combining needs, now or
+    /// later through [Self::set_cache_type].
     pub fn map_phys(
         &self,
         offset: usize,
         start: PhysAddr,
         end: PhysAddr,
         ct: CacheType,
-    ) -> Result<usize, TwzError> {
-        // TODO: temporary limit
-        let len = ((end.raw() - start.raw()) as usize).min(512 * 1024 * 1024);
-        self.do_map_phys(offset, start, len, ct, ct == CacheType::WriteCombining)
-    }
-
-    /// Maps the whole range with last-level entries, so that [Self::set_cache_type] can make it
-    /// write-combining later.
-    pub fn map_phys_small(
-        &self,
-        offset: usize,
-        start: PhysAddr,
-        end: PhysAddr,
-        ct: CacheType,
-    ) -> Result<usize, TwzError> {
-        self.do_map_phys(offset, start, (end.raw() - start.raw()) as usize, ct, true)
-    }
-
-    fn do_map_phys(
-        &self,
-        offset: usize,
-        start: PhysAddr,
-        len: usize,
-        ct: CacheType,
         small: bool,
-    ) -> Result<usize, TwzError> {
+    ) -> Result<(), TwzError> {
+        let len = (end.raw() - start.raw()) as usize;
         let mut pt = self.lock_page_tables();
         if len == 0 {
-            return Ok(0);
+            return Ok(());
         }
         let cursor = MappingCursor::new(VirtAddr::new(offset as u64).unwrap(), len);
         let mut fa = take_or_new_frame_allocator();
@@ -1613,7 +1591,7 @@ impl Object {
         let mut consist = Consistency::new_object_tables();
         let r = pt.mapper.map(cursor, &mut phys, &mut consist, &mut fa);
         pt.run_consistency(consist);
-        r.map(|_| len)
+        r
     }
 
     /// Change the cache type of a range mapped by [Self::map_phys], in place: entries stay
