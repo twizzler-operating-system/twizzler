@@ -6,6 +6,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 
 use secgate::TwzError;
@@ -287,9 +288,13 @@ impl SmolTcpListener {
      * machine)
      */
     // to think about: each socket must be pulled from the engine and checked for activeness.
-    pub fn accept(&self, flags: IoFlags) -> Result<(SmolTcpStream, SocketAddr), Error> {
+    pub fn accept(
+        &self,
+        flags: IoFlags,
+        timeout: Option<Duration>,
+    ) -> Result<(SmolTcpStream, SocketAddr), Error> {
         tracing::debug!("accept: {}", self.local_addr);
-        ENGINE.blocking(flags.contains(IoFlags::NONBLOCKING), |core| {
+        ENGINE.blocking(flags.contains(IoFlags::NONBLOCKING), timeout, |core| {
             let mut listeners = self.listeners.lock().unwrap();
 
             for listener in &mut *listeners {
@@ -452,12 +457,17 @@ impl SmolTcpStream {
     /// With `IoFlags::WAITALL` a blocking read returns only once `buf` is full, at EOF, or on an
     /// error (which is swallowed if some bytes were already taken). `IoFlags::PEEK` leaves the
     /// data queued and takes precedence.
-    pub fn read(&self, buf: &mut [u8], flags: IoFlags) -> Result<usize, Error> {
+    pub fn read(
+        &self,
+        buf: &mut [u8],
+        flags: IoFlags,
+        timeout: Option<Duration>,
+    ) -> Result<usize, Error> {
         let non_block = flags.contains(IoFlags::NONBLOCKING);
         let peek = flags.contains(IoFlags::PEEK);
         let wait_all = flags.contains(IoFlags::WAITALL) && !peek && !non_block;
         let mut done = 0;
-        let res = ENGINE.blocking(non_block, |core| {
+        let res = ENGINE.blocking(non_block, timeout, |core| {
             let socket = core.get_mutable_socket(self.inner.socket_handle);
             if socket.can_recv() {
                 if peek {
@@ -491,9 +501,14 @@ impl SmolTcpStream {
      * result - number of bytes written upon success; error upon error.
      * writes given data to the connected socket.
      */
-    pub fn write(&self, buf: &[u8], flags: IoFlags) -> Result<usize, Error> {
+    pub fn write(
+        &self,
+        buf: &[u8],
+        flags: IoFlags,
+        timeout: Option<Duration>,
+    ) -> Result<usize, Error> {
         let engine = &ENGINE;
-        engine.blocking_egress(flags.contains(IoFlags::NONBLOCKING), |core| {
+        engine.blocking_egress(flags.contains(IoFlags::NONBLOCKING), timeout, |core| {
             let socket = core.get_mutable_socket(self.inner.socket_handle);
             if socket.can_send() {
                 let n = socket.send_slice(buf).unwrap();
@@ -560,7 +575,12 @@ impl SmolTcpStream {
      * parameters: address(es) a list of addresses may be given. must take a REMOTE HOST'S
      * address return: a smoltcpstream that is connected to the remote server.
      */
-    pub fn connect<A: ToSocketAddrs>(flags: IoFlags, addr: A) -> Result<SmolTcpStream, Error> {
+    /// A blocking connect that outlasts `timeout` fails with `TimedOut`.
+    pub fn connect<A: ToSocketAddrs>(
+        flags: IoFlags,
+        addr: A,
+        timeout: Option<Duration>,
+    ) -> Result<SmolTcpStream, Error> {
         let mut sock = {
             // create new socket
             let rx_buffer = SocketBuffer::new(vec![0; RX_BUF_SIZE]);
@@ -579,23 +599,8 @@ impl SmolTcpStream {
         // It used to be added as one purely to borrow poll()'s retire-on-first-connection path,
         // which claimed the socket was *readable* on establishment as a side effect.
         let handle = ENGINE.add_socket(sock, None);
-
-        ENGINE.blocking(flags.contains(IoFlags::NONBLOCKING), |core| {
-            let socket = core.get_mutable_socket(handle);
-            if socket.may_send() || socket.may_recv() {
-                Ok(())
-            } else if !socket.is_active() {
-                tracing::debug!("connection reset! ({:?})", socket.state());
-                return Err(ErrorKind::ConnectionReset.into());
-            } else {
-                if flags.contains(IoFlags::NONBLOCKING) {
-                    Err(ErrorKind::InProgress.into())
-                } else {
-                    Err(ErrorKind::WouldBlock.into())
-                }
-            }
-        })?;
-
+        // Built before the wait so that a failed connect drops it, which closes the socket and
+        // returns the port.
         let smoltcpstream = SmolTcpStream {
             inner: Arc::new(TcpStreamInner {
                 socket_handle: handle,
@@ -604,6 +609,25 @@ impl SmolTcpStream {
                 is_ephemeral_port: true,
             }),
         };
+
+        let non_block = flags.contains(IoFlags::NONBLOCKING);
+        ENGINE
+            .blocking(non_block, timeout, |core| {
+                let socket = core.get_mutable_socket(handle);
+                if socket.may_send() || socket.may_recv() {
+                    Ok(())
+                } else if !socket.is_active() {
+                    tracing::debug!("connection reset! ({:?})", socket.state());
+                    return Err(ErrorKind::ConnectionReset.into());
+                } else {
+                    Err(ErrorKind::WouldBlock.into())
+                }
+            })
+            .map_err(|e| match e.kind() {
+                ErrorKind::WouldBlock if non_block => ErrorKind::InProgress.into(),
+                ErrorKind::WouldBlock => ErrorKind::TimedOut.into(),
+                _ => e,
+            })?;
         Ok(smoltcpstream)
     }
 
@@ -775,9 +799,10 @@ impl UdpSocket {
         &self,
         buf: &mut [u8],
         flags: IoFlags,
+        timeout: Option<Duration>,
     ) -> Result<(usize, Option<UdpMetadata>), Error> {
         let engine = &ENGINE;
-        engine.blocking(flags.contains(IoFlags::NONBLOCKING), |core| {
+        engine.blocking(flags.contains(IoFlags::NONBLOCKING), timeout, |core| {
             let socket = core.get_mutable_udp_socket(self.inner.socket_handle);
             if socket.can_recv() {
                 // `can_recv()` answers "is a datagram queued", not "does it fit in `buf`" -- and
@@ -856,8 +881,13 @@ impl UdpSocket {
         })
     }
 
-    pub fn read(&self, buf: &mut [u8], flags: IoFlags) -> Result<usize, Error> {
-        self.read_from(buf, flags).map(|x| x.0)
+    pub fn read(
+        &self,
+        buf: &mut [u8],
+        flags: IoFlags,
+        timeout: Option<Duration>,
+    ) -> Result<usize, Error> {
+        self.read_from(buf, flags, timeout).map(|x| x.0)
     }
 }
 
@@ -867,8 +897,14 @@ impl UdpSocket {
      * result - number of bytes written upon success; error upon error.
      * writes given data to the connected socket.
      */
-    pub fn write_to(&self, buf: &[u8], meta: UdpMetadata, flags: IoFlags) -> Result<(), Error> {
-        ENGINE.blocking_egress(flags.contains(IoFlags::NONBLOCKING), |core| {
+    pub fn write_to(
+        &self,
+        buf: &[u8],
+        meta: UdpMetadata,
+        flags: IoFlags,
+        timeout: Option<Duration>,
+    ) -> Result<(), Error> {
+        ENGINE.blocking_egress(flags.contains(IoFlags::NONBLOCKING), timeout, |core| {
             let socket = core.get_mutable_udp_socket(self.inner.socket_handle);
             if socket.can_send() {
                 // See the ASYMMETRY note in `read_from`: this is the send-side half of it.
@@ -902,13 +938,18 @@ impl UdpSocket {
         })
     }
 
-    pub fn write(&self, buf: &[u8], flags: IoFlags) -> Result<(), Error> {
+    pub fn write(
+        &self,
+        buf: &[u8],
+        flags: IoFlags,
+        timeout: Option<Duration>,
+    ) -> Result<(), Error> {
         let target = *self.inner.connect_addr.lock().unwrap();
         let meta = match target {
             Some(addr) => UdpMetadata::from(addr),
             None => return Err(ErrorKind::NotConnected.into()),
         };
-        self.write_to(buf, meta, flags)
+        self.write_to(buf, meta, flags, timeout)
     }
 
     pub fn flush(&self) -> Result<(), Error> {
@@ -1083,7 +1124,7 @@ pub fn dns(query: &str) -> Result<Vec<SocketAddr>, Error> {
     let handle = core.add_dns_socket(socket);
     drop(core);
 
-    let res = ENGINE.blocking(false, |core| {
+    let res = ENGINE.blocking(false, None, |core| {
         let socket = core.get_mutable_dns_socket(handle);
         let res = socket.get_query_result(qh);
         match res {

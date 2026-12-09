@@ -1262,12 +1262,16 @@ impl Engine {
     // Block until f returns Ok(R), and then return R. Note that f may be called multiple times,
     // and it may be called spuriously. If f returns Err(e) with e.kind() anything other than
     // NonBlock, return the error.
+    //
+    // With a `timeout`, a blocking call gives up with the closure's WouldBlock once that long has
+    // passed without f succeeding.
     pub fn blocking<R>(
         &self,
         non_block: bool,
+        timeout: Option<std::time::Duration>,
         f: impl FnMut(&mut Core) -> std::io::Result<R>,
     ) -> std::io::Result<R> {
-        self.blocking_inner(non_block, false, f)
+        self.blocking_inner(non_block, false, timeout, f)
     }
 
     /// `blocking`, for operations that queue egress.
@@ -1292,15 +1296,17 @@ impl Engine {
     pub fn blocking_egress<R>(
         &self,
         non_block: bool,
+        timeout: Option<std::time::Duration>,
         f: impl FnMut(&mut Core) -> std::io::Result<R>,
     ) -> std::io::Result<R> {
-        self.blocking_inner(non_block, true, f)
+        self.blocking_inner(non_block, true, timeout, f)
     }
 
     fn blocking_inner<R>(
         &self,
         non_block: bool,
         egress: bool,
+        timeout: Option<std::time::Duration>,
         mut f: impl FnMut(&mut Core) -> std::io::Result<R>,
     ) -> std::io::Result<R> {
         // Before the lock, not after: a compartment wedged on `core` or asleep in `wait` still
@@ -1320,6 +1326,7 @@ impl Engine {
             }
             return Ok(r);
         }
+        let deadline = timeout.map(|t| std::time::Instant::now() + t);
         // Immediately poll, since we wait to have as up-to-date state as possible.
         core.poll(&self.waiter);
         // **Not for non-blocking callers, and not while holding `core`.**
@@ -1368,7 +1375,17 @@ impl Engine {
                     // wake syscall outside the lock would let the poll thread run, notify, and
                     // find no waiter -- a lost wakeup, and a hang rather than a slow path.
                     self.wake();
-                    core = self.waiter.wait(core).unwrap();
+                    core = match deadline {
+                        None => self.waiter.wait(core).unwrap(),
+                        Some(deadline) => {
+                            let left =
+                                deadline.saturating_duration_since(std::time::Instant::now());
+                            if left.is_zero() {
+                                return Err(e);
+                            }
+                            self.waiter.wait_timeout(core, left).unwrap().0
+                        }
+                    };
                     ENGINE_WAKES.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(e) => return Err(e),

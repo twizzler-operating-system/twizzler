@@ -40,6 +40,7 @@ fn usage() -> ! {
            connect-drop <linger_ms> connect, send `bye`, drop the stream, then linger\n  \
            connect-n <count>        `count` sequential connections, one at a time\n  \
            connect-trickle <count>  connect, send `count` spaced 100-byte pieces of the bulk pattern\n  \
+           connect-stall <ms>       connect, read nothing for `ms`, then read to end of stream\n  \
            connect-recv <len>       connect, read `len` bytes of the bulk pattern, expect EOF\n  \
            connect-halfclose <msg>  connect, send msg, shut down writing, read the reply back\n  \
            udp-send <count>         send `count` datagrams\n  \
@@ -77,6 +78,7 @@ fn main() -> ExitCode {
         "connect-drop" => connect_drop(target, arg.parse().unwrap_or(2000)),
         "connect-n" => connect_repeatedly(target, arg.parse().unwrap_or(2)),
         "connect-trickle" => connect_trickle(target, arg.parse().unwrap_or(4)),
+        "connect-stall" => connect_stall(target, arg.parse().unwrap_or(1000)),
         "connect-recv" => connect_recv(target, arg.parse().unwrap_or(0)),
         "connect-halfclose" => connect_halfclose(target, arg),
         "udp-send" => udp_send(target, arg.parse().unwrap_or(4)),
@@ -251,6 +253,25 @@ fn connect_trickle(target: &str, count: usize) -> std::io::Result<()> {
     // As in `connect_drop`: the FIN needs a poll pass before the compartment goes away.
     sleep(Duration::from_millis(500));
     Ok(())
+}
+
+/// Leave whatever the far end sends unread for `stall_ms`, so its writes back up, then read it all.
+fn connect_stall(target: &str, stall_ms: u64) -> std::io::Result<()> {
+    let stream = TcpStream::connect(target)?;
+    sleep(Duration::from_millis(stall_ms));
+    let fd = stream.as_raw_fd();
+    let deadline = Instant::now() + READ_TIMEOUT;
+    let mut buf = vec![0u8; 65536];
+    while Instant::now() < deadline {
+        let mut ctx = IoCtx::new(None, IoFlags::NONBLOCKING, None);
+        match twz_rt_fd_pread(fd, &mut buf, &mut ctx) {
+            Ok(0) => return Ok(()),
+            Ok(_) => {}
+            Err(e) if e == TwzError::WOULD_BLOCK => sleep(CLOSE_POLL),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(std::io::Error::other("no EOF after the stall"))
 }
 
 /// Send `count` datagrams, spaced out.

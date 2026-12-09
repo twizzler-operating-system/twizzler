@@ -1,9 +1,4 @@
-use std::{
-    ffi::c_void,
-    io::ErrorKind,
-    net::SocketAddr,
-    sync::{Arc, OnceLock},
-};
+use std::{ffi::c_void, io::ErrorKind, net::SocketAddr, sync::Arc};
 
 use monitor_api::CompartmentHandle;
 use naming_core::{DevFs, GetFlags, NsNode, NsNodeKind};
@@ -241,9 +236,14 @@ pub fn open(
             let addr =
                 binding_ref::<twizzler_rt_abi::bindings::socket_bind_info>(binding, binding_len)?;
             if addr.prot == prot_kind_ProtKind_Stream {
-                Some(Arc::new(SocketKind::connect(SocketAddr::from(
-                    SocketAddress(addr.addr),
-                ))?))
+                let prior = existing_fd.and_then(|fd| {
+                    let slots = get_fd_slots().read().unwrap();
+                    slots.get(fd as usize).map(|fd| fd.file.clone())
+                });
+                Some(Arc::new(SocketKind::connect(
+                    SocketAddr::from(SocketAddress(addr.addr)),
+                    prior.as_ref().and_then(|file| file.as_socket()),
+                )?))
             } else {
                 let binding = get_fd_slots().read().unwrap();
                 let Some(fd) = binding.get(existing_fd.unwrap() as usize) else {
@@ -267,7 +267,7 @@ pub fn open(
                 Err(_) => {
                     // If we can't read the bind info, treat it as a "no bind info" case and create
                     // an unbound socket
-                    Some(Arc::new(SocketKind::UdpSocket(OnceLock::new())))
+                    Some(Arc::new(SocketKind::unbound()))
                 }
                 Ok(addr) => {
                     if addr.prot == prot_kind_ProtKind_Stream {

@@ -954,3 +954,139 @@ fn udp_peek_leaves_the_datagram() {
     expect_peer_ok(peer, "udp-send");
     twizzler_rt_abi::fd::twz_rt_fd_close(kq);
 }
+
+// --- timeouts --------------------------------------------------------------------------------
+
+use twizzler_rt_abi::{
+    bindings::{IO_REGISTER_READTIMEOUT, IO_REGISTER_WRITETIMEOUT},
+    io::{twz_rt_fd_get_config, twz_rt_fd_set_config},
+};
+
+/// The timeout every test below sets, and so the least a timed-out call may have taken.
+const IO_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// std documents either kind for an expired socket timeout.
+fn is_timeout(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    matches!(e.kind(), WouldBlock | TimedOut)
+}
+
+/// A read with nothing to read gives up after the read timeout, and the stream carries on working
+/// in both directions afterwards.
+#[test]
+fn read_timeout_fires_and_the_stream_survives() {
+    setup();
+    let listener = TcpListener::bind("0.0.0.0:7718").expect("bind");
+    let peer = spawn_peer("10.0.2.118", "connect-echo", "10.0.2.100:7718", "timeouts");
+    let mut stream = accept_within(&listener, PEER_TIMEOUT, "read timeout");
+    let mut buf = [0u8; 8];
+    stream.read_exact(&mut buf).expect("read");
+
+    stream.set_read_timeout(Some(IO_TIMEOUT)).expect("set");
+    assert_eq!(stream.read_timeout().expect("get"), Some(IO_TIMEOUT));
+    let start = Instant::now();
+    // The peer is waiting for its echo, so nothing more is coming.
+    let err = stream.read(&mut [0u8; 8]).expect_err("read returned");
+    assert!(is_timeout(&err), "read failed with {err}");
+    assert!(start.elapsed() >= IO_TIMEOUT, "read gave up early");
+
+    stream
+        .write_all(&buf)
+        .expect("write after a timed-out read");
+    expect_peer_ok(peer, "connect-echo");
+    stream.set_read_timeout(None).expect("clear");
+    assert_eq!(stream.read_timeout().expect("get"), None);
+    assert_eq!(
+        stream.read(&mut buf).expect("read after a timed-out read"),
+        0
+    );
+}
+
+/// accept() is bounded by the listener's read timeout.
+#[test]
+fn accept_timeout_fires() {
+    setup();
+    let listener = TcpListener::bind("0.0.0.0:7719").expect("bind");
+    let millis = IO_TIMEOUT.as_millis() as u64;
+    twz_rt_fd_set_config(listener.as_raw_fd(), IO_REGISTER_READTIMEOUT, millis).expect("set");
+    let start = Instant::now();
+    let err = listener
+        .accept()
+        .expect_err("accepted a connection nobody made");
+    assert!(is_timeout(&err), "accept failed with {err}");
+    assert!(start.elapsed() >= IO_TIMEOUT, "accept gave up early");
+}
+
+/// How long the `connect-stall` peer leaves its socket unread. It has to outlast the accept, the
+/// writes that fill both buffers and the timeout itself, on a loaded boot.
+const STALL_MS: u64 = 5000;
+
+/// A write the peer's full window is holding back gives up after the write timeout.
+#[test]
+fn write_timeout_fires_under_backpressure() {
+    setup();
+    let listener = TcpListener::bind("0.0.0.0:7720").expect("bind");
+    let peer = spawn_peer(
+        "10.0.2.120",
+        "connect-stall",
+        "10.0.2.100:7720",
+        &STALL_MS.to_string(),
+    );
+    let mut stream = accept_within(&listener, PEER_TIMEOUT, "write timeout");
+    let fd = stream.as_raw_fd();
+    // Through the register: std's `set_write_timeout` does not name this one.
+    let millis = IO_TIMEOUT.as_millis() as u64;
+    twz_rt_fd_set_config(fd, IO_REGISTER_WRITETIMEOUT, millis).expect("set");
+    assert_eq!(
+        twz_rt_fd_get_config::<u64>(fd, IO_REGISTER_WRITETIMEOUT),
+        Ok(millis)
+    );
+    // The C library's shape of the same register.
+    let c_shape = twz_rt_fd_get_config::<option_duration>(fd, IO_REGISTER_WRITETIMEOUT).unwrap();
+    assert_eq!(
+        (
+            c_shape.is_some,
+            c_shape.dur.seconds,
+            c_shape.dur.nanos as u128
+        ),
+        (1, 0, IO_TIMEOUT.as_nanos())
+    );
+    assert_eq!(stream.read_timeout().expect("get"), None);
+
+    let chunk = [0u8; 16384];
+    let mut written = 0;
+    let (err, waited) = loop {
+        let start = Instant::now();
+        match stream.write(&chunk) {
+            Ok(n) => written += n,
+            Err(e) => break (e, start.elapsed()),
+        }
+        assert!(written < 4 << 20, "no backpressure after {written} bytes");
+    };
+    assert!(
+        is_timeout(&err),
+        "write failed with {err} after {written} bytes"
+    );
+    assert!(waited >= IO_TIMEOUT, "write gave up early");
+    drop(stream);
+    expect_peer_ok(peer, "connect-stall");
+}
+
+/// A connect nobody answers gives up after the socket's write timeout, which is the register
+/// `connect_timeout` is meant to set.
+#[test]
+fn connect_to_a_dead_address_times_out() {
+    use twizzler_rt_abi::fd::{twz_rt_fd_open_socket, twz_rt_fd_socket_reconnect, ProtKind};
+    setup();
+    let fd = twz_rt_fd_open_socket(0, ProtKind::Stream).expect("socket");
+    let millis = IO_TIMEOUT.as_millis() as u64;
+    twz_rt_fd_set_config(fd, IO_REGISTER_WRITETIMEOUT, millis).expect("set");
+    // On our subnet, so the stack asks for it by ARP, and nobody has it.
+    let dead: std::net::SocketAddr = "10.0.2.240:7799".parse().unwrap();
+    let start = Instant::now();
+    let err = twz_rt_fd_socket_reconnect(fd, dead.into(), 0, ProtKind::Stream)
+        .expect_err("connected to an address nobody has");
+    assert_eq!(err, twizzler_rt_abi::error::TwzError::TIMED_OUT);
+    assert!(start.elapsed() >= IO_TIMEOUT, "connect gave up early");
+    twizzler_rt_abi::fd::twz_rt_fd_close(fd);
+}
