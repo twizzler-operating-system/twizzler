@@ -333,7 +333,7 @@ fn disk_files(
                     anyhow::bail!("disk-files entry names unknown build {}", name);
                 };
                 // Already noted when the build itself was skipped.
-                if !ext.present() {
+                if ext.missing().is_some() {
                     continue;
                 }
                 repo_root.join(ext.out_dir(config)).join(from)

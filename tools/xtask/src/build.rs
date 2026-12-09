@@ -222,11 +222,11 @@ fn run_external_builds(
     let toolchain = crate::toolchain::get_toolchain_path()?.canonicalize()?;
     let triple = build_config.twz_triple().to_string();
     for ext in &crate::third_party::third_party(workspace)?.builds {
-        if !ext.present() {
+        if let Some(path) = ext.missing() {
             eprintln!(
                 "note: skipping external build {} ({} not present)",
                 ext.name,
-                ext.requires.as_ref().unwrap().display()
+                path.display()
             );
             continue;
         }

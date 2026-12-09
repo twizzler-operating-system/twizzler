@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    sync::OnceLock,
 };
 
 use anyhow::{anyhow, bail, Context};
@@ -44,8 +43,9 @@ pub struct ExternalBuild {
 }
 
 impl ExternalBuild {
-    pub fn present(&self) -> bool {
-        self.requires.as_ref().is_none_or(|p| p.exists())
+    /// The `requires` path, if it is absent.
+    pub fn missing(&self) -> Option<&Path> {
+        self.requires.as_deref().filter(|p| !p.exists())
     }
 
     /// Relative to the repo root.
@@ -98,16 +98,7 @@ pub struct ThirdParty {
     pub builds: Vec<ExternalBuild>,
 }
 
-pub fn third_party(workspace: &Workspace) -> anyhow::Result<&'static ThirdParty> {
-    static CACHE: OnceLock<ThirdParty> = OnceLock::new();
-    if let Some(tp) = CACHE.get() {
-        return Ok(tp);
-    }
-    let tp = load(workspace)?;
-    Ok(CACHE.get_or_init(|| tp))
-}
-
-fn load(workspace: &Workspace) -> anyhow::Result<ThirdParty> {
+pub fn third_party(workspace: &Workspace) -> anyhow::Result<ThirdParty> {
     let mut tp = ThirdParty::default();
     let Some(table) = workspace
         .custom_metadata()
