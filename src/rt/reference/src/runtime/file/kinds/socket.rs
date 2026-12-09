@@ -57,9 +57,18 @@ impl SocketKind {
         }
     }
 
-    /// A socket with no endpoint yet; only its registers mean anything until it is connected.
+    /// A socket with no endpoint yet; only its registers mean anything until it is bound or
+    /// connected.
     pub fn unbound() -> Self {
         Sock::UdpSocket(OnceLock::new()).into()
+    }
+
+    /// `sock` with the timeouts of `prior`, the unbound socket it takes the place of.
+    fn replacing(prior: Option<&SocketKind>, sock: Sock) -> Self {
+        let timeouts = [false, true]
+            .map(|write| prior.and_then(|p| p.timeout(write)))
+            .map(|t| AtomicU64::new(t.map_or(0, |t| t.as_nanos() as u64)));
+        Self { sock, timeouts }
     }
 
     fn get_endpoint_addr(&self, peer: bool) -> Result<SocketAddress> {
@@ -94,19 +103,19 @@ impl SocketKind {
         }
     }
 
-    pub fn bind<A: ToSocketAddrs>(addr: A) -> Result<Self> {
+    pub fn bind<A: ToSocketAddrs>(addr: A, prior: Option<&SocketKind>) -> Result<Self> {
         tracing::debug!(
             "Binding TCP socket to address {:?}",
             addr.to_socket_addrs().map(|mut x| x.next())
         );
         SmolTcpListener::bind(addr)
-            .map(|listener| Sock::TcpListener(Arc::new(listener)).into())
+            .map(|listener| Self::replacing(prior, Sock::TcpListener(Arc::new(listener))))
             .map_err(Into::into)
     }
 
-    pub fn udp_bind<A: ToSocketAddrs>(addr: A) -> Result<Self> {
+    pub fn udp_bind<A: ToSocketAddrs>(addr: A, prior: Option<&SocketKind>) -> Result<Self> {
         UdpSocket::bind(addr)
-            .map(|listener| Sock::UdpSocket(OnceLock::from(Arc::new(listener))).into())
+            .map(|sock| Self::replacing(prior, Sock::UdpSocket(OnceLock::from(Arc::new(sock)))))
             .map_err(Into::into)
     }
 
@@ -132,22 +141,15 @@ impl SocketKind {
         }
     }
 
-    /// Connect a stream. `prior` is the unconnected socket this one replaces: its timeouts carry
-    /// over, and its write timeout bounds the connect.
+    /// Connect a stream, within the write timeout of `prior` if it has one.
     pub fn connect<A: ToSocketAddrs>(addr: A, prior: Option<&SocketKind>) -> Result<Self> {
         tracing::info!(
             "Connecting to socket at address {:?}",
             addr.to_socket_addrs().map(|mut x| x.next())
         );
-        let timeouts = [false, true]
-            .map(|write| prior.and_then(|p| p.timeout(write)))
-            .map(|t| AtomicU64::new(t.map_or(0, |t| t.as_nanos() as u64)));
         let timeout = prior.and_then(|p| p.timeout(true));
         SmolTcpStream::connect(IoFlags::empty(), addr, timeout)
-            .map(|stream| SocketKind {
-                sock: Sock::TcpStream(Arc::new(stream)),
-                timeouts,
-            })
+            .map(|stream| Self::replacing(prior, Sock::TcpStream(Arc::new(stream))))
             .map_err(Into::into)
     }
 

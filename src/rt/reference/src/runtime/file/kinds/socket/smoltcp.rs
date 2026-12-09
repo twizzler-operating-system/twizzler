@@ -105,7 +105,8 @@ impl SmolTcpListener {
     /// Listen on the first of `addrs` whose port can be had.
     pub fn bind<A: ToSocketAddrs>(addrs: A) -> Result<SmolTcpListener, Error> {
         for addr in addrs.to_socket_addrs()? {
-            let Some(port) = ENGINE.allocate_port(Some(addr.port())) else {
+            // Port 0 asks for any port.
+            let Some(port) = ENGINE.allocate_port(Some(addr.port()).filter(|p| *p != 0)) else {
                 continue;
             };
             let group = WAITERS.alloc_group();

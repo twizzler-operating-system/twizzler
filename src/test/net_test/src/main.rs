@@ -954,7 +954,7 @@ fn udp_peek_leaves_the_datagram() {
 // --- timeouts --------------------------------------------------------------------------------
 
 use twizzler_rt_abi::{
-    bindings::{IO_REGISTER_READTIMEOUT, IO_REGISTER_WRITETIMEOUT},
+    bindings::{IO_REGISTER_ADDR, IO_REGISTER_READTIMEOUT, IO_REGISTER_WRITETIMEOUT},
     io::{twz_rt_fd_get_config, twz_rt_fd_set_config},
 };
 
@@ -998,19 +998,28 @@ fn read_timeout_fires_and_the_stream_survives() {
     );
 }
 
-/// accept() is bounded by the listener's read timeout.
+/// accept() is bounded by the listener's read timeout, set here before the bind, as a C program
+/// sets it. The bind is to port 0, which has to come back as a port.
 #[test]
 fn accept_timeout_fires() {
+    use twizzler_rt_abi::fd::{
+        twz_rt_fd_open_socket, twz_rt_fd_open_socket_accept, twz_rt_fd_socket_rebind, ProtKind,
+        SocketAddress,
+    };
     setup();
-    let listener = TcpListener::bind("0.0.0.0:7719").expect("bind");
+    let fd = twz_rt_fd_open_socket(0, ProtKind::Stream).expect("socket");
     let millis = IO_TIMEOUT.as_millis() as u64;
-    twz_rt_fd_set_config(listener.as_raw_fd(), IO_REGISTER_READTIMEOUT, millis).expect("set");
+    twz_rt_fd_set_config(fd, IO_REGISTER_READTIMEOUT, millis).expect("set");
+    let any: std::net::SocketAddr = "0.0.0.0:0".parse().unwrap();
+    twz_rt_fd_socket_rebind(fd, any.into(), 0, ProtKind::Stream).expect("bind");
+    let bound = twz_rt_fd_get_config::<SocketAddress>(fd, IO_REGISTER_ADDR).expect("address");
+    assert_ne!(std::net::SocketAddr::from(bound).port(), 0);
+
     let start = Instant::now();
-    let err = listener
-        .accept()
-        .expect_err("accepted a connection nobody made");
-    assert!(is_timeout(&err), "accept failed with {err}");
+    let err = twz_rt_fd_open_socket_accept(fd, 0).expect_err("accepted a connection nobody made");
+    assert_eq!(err, twizzler_rt_abi::error::TwzError::WOULD_BLOCK);
     assert!(start.elapsed() >= IO_TIMEOUT, "accept gave up early");
+    twizzler_rt_abi::fd::twz_rt_fd_close(fd);
 }
 
 /// How long the `connect-stall` peer leaves its socket unread. It has to outlast the accept, the

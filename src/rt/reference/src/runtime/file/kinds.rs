@@ -178,6 +178,11 @@ pub fn open(
     binding_len: usize,
     opts: OperationOptions,
 ) -> Result<Option<FdImpl>> {
+    // The socket a bind or connect takes the place of.
+    let prior_socket = || {
+        let slots = get_fd_slots().read().unwrap();
+        slots.get(existing_fd? as usize).map(|fd| fd.file.clone())
+    };
     Ok(match kind {
         OpenKind::Path => {
             let info = binding_ref::<open_info>(binding, binding_len)?;
@@ -236,10 +241,7 @@ pub fn open(
             let addr =
                 binding_ref::<twizzler_rt_abi::bindings::socket_bind_info>(binding, binding_len)?;
             if addr.prot == prot_kind_ProtKind_Stream {
-                let prior = existing_fd.and_then(|fd| {
-                    let slots = get_fd_slots().read().unwrap();
-                    slots.get(fd as usize).map(|fd| fd.file.clone())
-                });
+                let prior = prior_socket();
                 Some(Arc::new(SocketKind::connect(
                     SocketAddr::from(SocketAddress(addr.addr)),
                     prior.as_ref().and_then(|file| file.as_socket()),
@@ -270,15 +272,14 @@ pub fn open(
                     Some(Arc::new(SocketKind::unbound()))
                 }
                 Ok(addr) => {
-                    if addr.prot == prot_kind_ProtKind_Stream {
-                        Some(Arc::new(SocketKind::bind(SocketAddr::from(
-                            SocketAddress(addr.addr),
-                        ))?))
+                    let prior = prior_socket();
+                    let prior = prior.as_ref().and_then(|file| file.as_socket());
+                    let addr = (SocketAddr::from(SocketAddress(addr.addr)), addr.prot);
+                    Some(Arc::new(if addr.1 == prot_kind_ProtKind_Stream {
+                        SocketKind::bind(addr.0, prior)?
                     } else {
-                        Some(Arc::new(SocketKind::udp_bind(SocketAddr::from(
-                            SocketAddress(addr.addr),
-                        ))?))
-                    }
+                        SocketKind::udp_bind(addr.0, prior)?
+                    }))
                 }
             }
         }
