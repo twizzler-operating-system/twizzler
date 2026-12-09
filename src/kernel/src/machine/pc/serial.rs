@@ -199,6 +199,11 @@ impl SerialPort {
         self.tx_len > 0
     }
 
+    fn write_now(&mut self, data: &[u8]) {
+        while self.pump(true) {}
+        let _ = self.write_str(unsafe { core::str::from_utf8_unchecked(data) });
+    }
+
     pub fn receive(&mut self) -> u8 {
         unsafe { self.read_reg(Self::DATA) }
     }
@@ -460,9 +465,7 @@ fn port(debug: bool) -> &'static SimpleLock<SerialPort> {
 
 /// Synchronous. Queued bytes go out first, so output stays in the order it was written.
 pub fn write(data: &[u8], _flags: crate::log::KernelConsoleWriteFlags, debug: bool) {
-    let mut serial = port(debug).lock();
-    while serial.pump(true) {}
-    let _ = serial.write_str(unsafe { core::str::from_utf8_unchecked(data) });
+    port(debug).lock().write_now(data);
 }
 
 /// Holds `data` for [`pump`], whole so that no other write lands inside it. Returns false when
@@ -470,8 +473,7 @@ pub fn write(data: &[u8], _flags: crate::log::KernelConsoleWriteFlags, debug: bo
 pub fn queue(data: &[u8], debug: bool) -> bool {
     let mut serial = port(debug).lock();
     if data.len() > TX_QUEUE_LEN {
-        while serial.pump(true) {}
-        let _ = serial.write_str(unsafe { core::str::from_utf8_unchecked(data) });
+        serial.write_now(data);
         return true;
     }
     if data.len() > TX_QUEUE_LEN - serial.tx_len {
