@@ -1226,10 +1226,6 @@ bitflags::bitflags! {
     }
 }
 
-/// Snapshot the instance IDs of every compartment the monitor currently knows about.
-///
-/// A snapshot, not an iterator: the set changes as compartments start and exit, and an
-/// index-based `nth` walk over it would skip or repeat entries when it did.
 /// Bytes per object in the [monitor_rt_object_adjacent_map] request: id, then map flags.
 pub const ADJACENT_ENTRY_LEN: usize = size_of::<u128>() + size_of::<u32>();
 
@@ -1252,6 +1248,10 @@ pub fn object_adjacent_map(
     monitor_rt_object_adjacent_map(objs.len()).map(|addrs| addrs.slot)
 }
 
+/// Snapshot the instance IDs of every compartment the monitor currently knows about.
+///
+/// A snapshot, not an iterator: the set changes as compartments start and exit, and an
+/// index-based `nth` walk over it would skip or repeat entries when it did.
 pub fn compartment_ids() -> Result<Vec<ObjID>, TwzError> {
     const ID_LEN: usize = size_of::<u128>();
     let count = monitor_rt_get_compartment_ids()?;

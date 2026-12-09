@@ -292,6 +292,14 @@ fn run_brush(pty_id: ObjID) -> Result<(), TwzError> {
     Ok(())
 }
 
+fn is_script(path: &str) -> bool {
+    use std::io::Read;
+    let mut magic = [0u8; 2];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .is_ok_and(|_| &magic == b"#!")
+}
+
 /// Run the program named by `--autostart` and shut the guest down when it exits.
 ///
 /// Two conveniences, both because getting either wrong wastes a whole boot:
@@ -311,14 +319,6 @@ fn run_brush(pty_id: ObjID) -> Result<(), TwzError> {
 /// failures exit with the shell's codes for them -- 127 for a name that resolved to nothing, 126
 /// for one that resolved but could not be run -- so the harness's status distinguishes them from
 /// anything the program itself returns.
-fn is_script(path: &str) -> bool {
-    use std::io::Read;
-    let mut magic = [0u8; 2];
-    std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut magic))
-        .is_ok_and(|_| &magic == b"#!")
-}
-
 fn run_autostart(autostart: &str, autostart_args: &[String]) {
     // With `--statexit`, rebaseline the kernel's profiles here so the counters printed at exit
     // cover the autostart program alone rather than boot plus the program.
