@@ -589,6 +589,11 @@ fn pager_compl_handle_object_info(id: ObjID, info: ObjectInfo, rk: &ReqKind) -> 
             // page -- so its floor is the meta page directly, with no FOT to read.
             obj.mark_external();
         }
+    } else if matches!(rk, ReqKind::Create(_, _, nonce) if *nonce != 0) {
+        // A fresh nonce makes the id new to the store, which now holds its meta page and nothing
+        // else: the length `sys_object_create` records on the object it builds and drops.
+        obj.set_known_len(0);
+        obj.mark_known_len_exact();
     }
     // Both before `register_object`, so nothing can look the object up and race a `check_id`
     // against either.
