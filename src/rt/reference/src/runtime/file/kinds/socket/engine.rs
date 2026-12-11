@@ -287,11 +287,13 @@ impl IfaceSet {
             let now = Instant::now();
             iface.poll_maintenance(now);
             loop {
-                if let Some(frame) = self.device.peek_rx() {
-                    if !admit(frame, socketset) {
-                        self.device.drop_rx();
-                        continue;
-                    }
+                // No frame: stop, or `receive` could take one that arrives now, unadmitted.
+                let Some(frame) = self.device.peek_rx() else {
+                    break;
+                };
+                if !admit(frame, socketset) {
+                    self.device.drop_rx();
+                    continue;
                 }
                 match iface.poll_ingress_single(now, &mut self.device, socketset) {
                     PollIngressSingleResult::None => break,
