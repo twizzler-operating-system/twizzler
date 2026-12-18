@@ -121,7 +121,7 @@ pub fn build_llvm(_cli: &BootstrapOptions) -> anyhow::Result<()> {
 
     cfg.out_dir(&llvm_build_path)
         .profile("Release")
-        .define("LLVM_ENABLE_ASSERTIONS", "ON")
+        .define("LLVM_ENABLE_ASSERTIONS", "OFF")
         .define("LLVM_UNREACHABLE_OPTIMIZE", "OFF")
         .define("LLVM_ENABLE_PLUGINS", "")
         .define("LLVM_TARGETS_TO_BUILD", "AArch64;X86")

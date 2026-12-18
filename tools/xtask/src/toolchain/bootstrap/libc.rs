@@ -117,7 +117,10 @@ pub fn build_libc(_cli: &BootstrapOptions, triple: &Triple) -> anyhow::Result<()
         .arg("-Dlibgcc_dependency=true")
         .arg("-Duse_freestnd_hdrs=enabled")
         .arg(format!("--cross-file={}", cross_file.display()))
-        .arg("--buildtype=debugoptimized")
+        // -O3 with debug info kept; neither debugoptimized nor release, so mlibc's
+        // buildtype check leaves __MLIBC_DEBUG off.
+        .arg("-Doptimization=3")
+        .arg("-Ddebug=true")
         .arg(&build_dir)
         .arg(&mlibc_src)
         .status()?;
