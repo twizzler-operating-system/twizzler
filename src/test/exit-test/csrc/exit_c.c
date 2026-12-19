@@ -134,9 +134,13 @@ int main(int argc, char **argv) {
     if (!strcmp(mode, "thread-exit0") || !strcmp(mode, "thread-finish")) {
         int finish = !strcmp(mode, "thread-finish");
         pthread_t t1, t2;
-        pthread_create(&t1, NULL, finish ? return_from_thread : exit0_from_thread, NULL);
-        if (finish)
-            pthread_create(&t2, NULL, pthread_exit_from_thread, NULL);
+        if (pthread_create(&t1, NULL, finish ? return_from_thread : exit0_from_thread, NULL))
+            mark("create-failed");
+        else if (finish)
+            // Otherwise the two threads' marks race.
+            pthread_join(t1, NULL);
+        if (finish && pthread_create(&t2, NULL, pthread_exit_from_thread, NULL))
+            mark("create-failed");
         sleep(2);
         mark("main-woke");
         return finish ? 4 : 5;

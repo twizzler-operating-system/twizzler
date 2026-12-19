@@ -331,10 +331,14 @@ impl OomHandler for RuntimeOom {
             );
             return Err(());
         }
-        let (slot, id) = create_and_map().ok_or(())?;
         // reserve an additional page size at the base of the object for future use. This behavior
         // may change as the runtime is fleshed out.
         const HEAP_OFFSET: usize = NULLPAGE_SIZE * 512;
+        // No span can hold this, so claiming more would only use up SPAN_CAP for later growth.
+        if _layout.size() > MAX_SIZE - HEAP_OFFSET - TOP_OFFSET - VIRGIN_RESERVE {
+            return Err(());
+        }
+        let (slot, id) = create_and_map().ok_or(())?;
         // offset from the endpoint of the object to where the endpoint of the heap is: see the
         // module-level `TOP_OFFSET` (metadata page + a few pages for future FOT entries).
         let base = slot * MAX_SIZE + HEAP_OFFSET;

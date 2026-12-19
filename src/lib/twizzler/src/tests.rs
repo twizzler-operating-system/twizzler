@@ -235,3 +235,66 @@ mod tester {
         });
     }
 }
+
+#[cfg(test)]
+mod resolve_cache {
+    use std::time::{Duration, Instant};
+
+    use twizzler_abi::syscall::sys_object_read_map;
+    use twizzler_rt_abi::object::{MapFlags, ObjID, MAX_SIZE, NULLPAGE_SIZE};
+
+    use crate::{
+        object::{Object, ObjectBuilder, RawObject},
+        ptr::{GlobalPtr, InvPtr},
+    };
+
+    const RW: MapFlags = MapFlags::READ.union(MapFlags::WRITE);
+
+    fn source_to(target: ObjID) -> ObjID {
+        let id = ObjectBuilder::<u64>::default().build(0).unwrap().id();
+        let src = Object::<u64>::map(id, RW).unwrap();
+        let p = InvPtr::<u64>::new(&src, GlobalPtr::new(target, NULLPAGE_SIZE as u64)).unwrap();
+        unsafe { src.base_mut_ptr::<InvPtr<u64>>().write(p) };
+        id
+    }
+
+    fn follow(src: &Object<u64>) -> u64 {
+        unsafe { *(*src.base_ptr::<InvPtr<u64>>()).resolve() }
+    }
+
+    /// Resolves through `id` many times; returns its slot.
+    fn check(id: ObjID, want: u64) -> usize {
+        let src = Object::<u64>::map(id, RW).unwrap();
+        for _ in 0..100 {
+            assert_eq!(follow(&src), want);
+        }
+        src.handle().start() as usize / MAX_SIZE
+    }
+
+    #[test]
+    fn test_resolve_cache_release_and_reuse() {
+        let b = ObjectBuilder::default().build(11u64).unwrap();
+        let d = ObjectBuilder::default().build(22u64).unwrap();
+        let (a, c) = (source_to(b.id()), source_to(d.id()));
+        let slot = check(a, 11);
+        check(c, 22);
+
+        // Dropped and past the release queue's lifetime, the source must be unmapped.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while sys_object_read_map(None, slot).is_ok_and(|m| m.id == a) {
+            assert!(Instant::now() < deadline, "source {:?} never unmapped", a);
+            twizzler_rt_abi::core::twz_rt_gc();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        for _ in 0..8 {
+            check(a, 11);
+            check(c, 22);
+            check(source_to(d.id()), 22);
+        }
+
+        let mut src = Object::<u64>::map(a, RW).unwrap();
+        assert_eq!(follow(&src), 11);
+        src.update().unwrap();
+        assert_eq!(follow(&src), 11);
+    }
+}

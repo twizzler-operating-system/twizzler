@@ -177,7 +177,7 @@ pub(crate) fn reap_dead(handles: &mut HandleMgr<std::sync::Arc<Client>>) {
         .map(|(comp, desc, client)| (comp, desc, client.clone()))
         .collect();
     for (comp, desc, client) in dead {
-        tracing::info!(
+        tracing::debug!(
             "net client of exited compartment {} reaped: addr = {:?}",
             comp,
             client.addr.ipv4()
@@ -252,7 +252,7 @@ pub fn twz_net_open_client(config: NetClientConfig) -> Result<NetClientOpenInfo>
         hwaddr: addr.hwaddr(),
         addr_prefix_len: 8,
     };
-    tracing::info!(
+    tracing::debug!(
         "new net client: addr = {}, hwaddr = {}",
         ncinfo.addr,
         ncinfo.hwaddr

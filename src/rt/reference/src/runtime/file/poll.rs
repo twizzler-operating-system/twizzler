@@ -145,7 +145,8 @@ impl<'a> PollState<'a> {
 
     fn wait(&mut self) -> Result<usize, TwzError> {
         tracing::debug!("PollState::wait: initial ready={}", self.ready,);
-        if self.ready > 0 {
+        // A zero timeout is a readiness check: the kernel would block and wake on the timer.
+        if self.ready > 0 || self.timeout.is_some_and(|t| t.is_zero()) {
             return Ok(self.ready);
         }
         let r = sys_thread_sync(self.wps.as_mut_slice(), self.timeout);

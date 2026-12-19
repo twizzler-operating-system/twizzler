@@ -1,4 +1,7 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::{
+    cell::Cell,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 use twizzler_abi::{
     object::{MAX_SIZE, NULLPAGE_SIZE},
@@ -77,6 +80,18 @@ fn ring(pt: &AtomicU64) {
         usize::MAX,
     ));
     let _ = sys_thread_sync(&mut [op], None);
+}
+
+/// A wake owed to a queue's consumer. Valid while the queue's object stays mapped.
+#[derive(Clone, Copy)]
+pub struct Ring(*const AtomicU64);
+
+unsafe impl Send for Ring {}
+
+impl Ring {
+    pub fn ring(self) {
+        ring(unsafe { &*self.0 })
+    }
 }
 
 impl<S: Copy, C: Copy> Queue<S, C> {
@@ -198,6 +213,23 @@ impl<S: Copy, C: Copy> Queue<S, C> {
             .submit(QueueEntry::new(id, item), wait, ring, flags)
     }
 
+    /// As `submit`, but a wake owed to the consumer is returned rather than made.
+    pub fn submit_deferred(
+        &self,
+        id: u32,
+        item: S,
+        flags: SubmissionFlags,
+    ) -> Result<Option<Ring>, QueueError> {
+        let owed = Cell::new(None);
+        self.submission.submit(
+            QueueEntry::new(id, item),
+            wait,
+            |pt| owed.set(Some(Ring(pt))),
+            flags,
+        )?;
+        Ok(owed.get())
+    }
+
     /// Receive an item and request id from the sending subqueue.
     pub fn receive(&self, flags: ReceiveFlags) -> Result<(u32, S), QueueError> {
         self.with_guard(true, || self.submission.receive(wait, ring, flags))
@@ -208,6 +240,23 @@ impl<S: Copy, C: Copy> Queue<S, C> {
     pub fn complete(&self, id: u32, item: C, flags: SubmissionFlags) -> Result<(), QueueError> {
         self.completion
             .submit(QueueEntry::new(id, item), wait, ring, flags)
+    }
+
+    /// As `complete`, but a wake owed to the consumer is returned rather than made.
+    pub fn complete_deferred(
+        &self,
+        id: u32,
+        item: C,
+        flags: SubmissionFlags,
+    ) -> Result<Option<Ring>, QueueError> {
+        let owed = Cell::new(None);
+        self.completion.submit(
+            QueueEntry::new(id, item),
+            wait,
+            |pt| owed.set(Some(Ring(pt))),
+            flags,
+        )?;
+        Ok(owed.get())
     }
 
     /// Receive a completion item and id from the completion subqueue.

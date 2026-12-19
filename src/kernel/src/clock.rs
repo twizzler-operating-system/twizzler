@@ -152,8 +152,11 @@ impl TimeoutEntry {
         now_ns >= self.expire_ns
     }
 
-    fn call(self) {
-        (self.timeout.cb)(self.timeout.thread, self.timeout.sleep_gen)
+    /// The callback gets a clone; the entry's own reference comes back so the caller chooses where
+    /// it drops.
+    fn call(self) -> ThreadRef {
+        (self.timeout.cb)(self.timeout.thread.clone(), self.timeout.sleep_gen);
+        self.timeout.thread
     }
 }
 
@@ -201,7 +204,12 @@ struct TimeoutQueue {
     soft_current: usize,
     keys: heapless::Vec<usize, { NR_WINDOW_ENTRIES * NR_WINDOWS }>,
     next_key: usize,
+    /// References to exited threads, dropped by the timeout thread: a fired entry can hold the
+    /// last one, and `Thread::drop` takes sleeping mutexes, which interrupt context may not.
+    dead: heapless::Vec<ThreadRef, DEAD_MAX>,
 }
+
+const DEAD_MAX: usize = 128;
 
 #[derive(Debug, PartialEq, PartialOrd, Ord, Eq, Clone)]
 pub struct TimeoutKey {
@@ -234,6 +242,16 @@ impl TimeoutQueue {
             soft_current: 0,
             keys: heapless::Vec::new(),
             next_key: 0,
+            dead: heapless::Vec::new(),
+        }
+    }
+
+    fn retire(&mut self, thread: ThreadRef) {
+        if thread.is_exiting() {
+            if let Err(thread) = self.dead.push(thread) {
+                log::warn!("timeout queue: leaking an exited thread");
+                core::mem::forget(thread);
+            }
         }
     }
 
@@ -387,7 +405,8 @@ impl TimeoutQueue {
             Err(entry) => {
                 // Every window within the probe is full: the old behaviour, fired early.
                 log::warn!("timeout queue overflow");
-                entry.call();
+                let thread = entry.call();
+                self.retire(thread);
                 window
             }
         };
@@ -508,7 +527,8 @@ impl TimeoutQueue {
             let dest = (self.current + 1) % NR_WINDOWS;
             if let Err(entry) = self.push_spill(dest, entry) {
                 log::warn!("timeout queue overflow");
-                entry.call();
+                let thread = entry.call();
+                self.retire(thread);
             }
         }
         self.sync_occupied(window);
@@ -678,7 +698,11 @@ fn fire_due_timeouts(now_ns: u64) {
             return;
         };
         timerstats::fired(timeout.expire_ns, now_ns);
-        timeout.call();
+        let thread = timeout.call();
+        if thread.is_exiting() {
+            TIMEOUT_QUEUE.lock().retire(thread);
+            TIMEOUT_THREAD_CONDVAR.signal();
+        }
     }
     TIMEOUT_THREAD_CONDVAR.signal();
 }
@@ -687,13 +711,18 @@ extern "C" fn soft_timeout_clock() {
     /* TODO: use some heuristic to decide if we need to spend more time handling timeouts */
     loop {
         let mut tq = TIMEOUT_QUEUE.lock();
+        let dead = core::mem::take(&mut tq.dead);
         let now = crate::instant::current_ns();
         let timeout = tq.soft_advance(now);
         if let Some(timeout) = timeout {
             drop(tq);
+            drop(dead);
             timerstats::fired(timeout.expire_ns, now);
-            timeout.call();
+            drop(timeout.call());
             requeue_all();
+        } else if !dead.is_empty() {
+            drop(tq);
+            drop(dead);
         } else {
             let _ = TIMEOUT_THREAD_CONDVAR.wait(tq);
         }

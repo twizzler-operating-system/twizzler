@@ -19,7 +19,7 @@ use twizzler_rt_abi::{
     bindings::{
         option_duration, wait_kind, IO_REGISTER_ADDR, IO_REGISTER_BACKLOG, IO_REGISTER_PEER,
         IO_REGISTER_READTIMEOUT,
-        IO_REGISTER_SOCKET_FLAGS, IO_REGISTER_WRITETIMEOUT, WAIT_READ, WAIT_WRITE,
+        IO_REGISTER_SOCKET_FLAGS, IO_REGISTER_WRITETIMEOUT,
     },
     fd::{FdFlags, SocketAddress},
     io::IoFlags,
@@ -144,7 +144,7 @@ impl SocketKind {
 
     /// Connect a stream, within the write timeout of `prior` if it has one.
     pub fn connect<A: ToSocketAddrs>(addr: A, prior: Option<&SocketKind>) -> Result<Self> {
-        tracing::info!(
+        tracing::debug!(
             "Connecting to socket at address {:?}",
             addr.to_socket_addrs().map(|mut x| x.next())
         );
@@ -152,22 +152,6 @@ impl SocketKind {
         SmolTcpStream::connect(IoFlags::empty(), addr, timeout)
             .map(|stream| Self::replacing(prior, Sock::TcpStream(Arc::new(stream))))
             .map_err(Into::into)
-    }
-
-    pub fn is_ready(&self, kind: wait_kind) -> bool {
-        match kind {
-            x if x == WAIT_READ => match &self.sock {
-                Sock::TcpStream(smol_tcp_stream) => smol_tcp_stream.can_read(),
-                Sock::TcpListener(smol_tcp_listener) => smol_tcp_listener.can_read(),
-                Sock::UdpSocket(udp_socket) => udp_socket.get().map_or(false, |s| s.can_read()),
-            },
-            x if x == WAIT_WRITE => match &self.sock {
-                Sock::TcpStream(smol_tcp_stream) => smol_tcp_stream.can_write(),
-                Sock::TcpListener(smol_tcp_listener) => smol_tcp_listener.can_write(),
-                Sock::UdpSocket(udp_socket) => udp_socket.get().map_or(false, |s| s.can_write()),
-            },
-            _ => false,
-        }
     }
 }
 
@@ -350,7 +334,7 @@ impl Fd for SocketKind {
     }
 
     fn waitpoint(&self, kind: wait_kind) -> Result<WaitpointResult> {
-        let (arc, value): (Arc<AtomicU64>, u64) = match &self.sock {
+        let (arc, value, ready): (Arc<AtomicU64>, u64, bool) = match &self.sock {
             Sock::TcpStream(smol_tcp_stream) => smol_tcp_stream.waitpoint(kind)?,
             Sock::TcpListener(smol_tcp_listener) => smol_tcp_listener.waitpoint(kind)?,
             Sock::UdpSocket(udp_socket) => udp_socket
@@ -365,7 +349,7 @@ impl Fd for SocketKind {
                 op: ThreadSyncOp::Equal,
                 flags: ThreadSyncFlags::empty(),
             },
-            ready: self.is_ready(kind),
+            ready,
             keepalive: Some(arc),
         })
     }

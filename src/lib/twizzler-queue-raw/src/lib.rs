@@ -202,6 +202,13 @@ const ASYNC_SUBMIT_WAITING: u32 = 1 << 31;
 ///
 /// It also removes the one wart of the packed form: `setup_send_sleep_simple` returns `tail`
 /// unmasked, so a flag inside that word could flip the sleep predicate and cost a spurious wake.
+///
+/// An arm records the bell value the consumer read before arming: `(bell << 1) | 1`, in 31 bits.
+/// A producer clears the arm only if its own bump is newer than that value. Otherwise a producer
+/// that bumped, was delayed, and only then reached `take_consumer_waiting` cleared an arm made
+/// *after* the consumer had already seen and drained its entry. The consumer then parked on the
+/// current bell with the flag clear, and every later ring skipped the wake. A bare
+/// `CONSUMER_WAITING` (epoch 0, which the kernel's arm repair writes) is always honoured.
 const CONSUMER_WAITING: u32 = 1;
 
 /// Pads a field out to its own cache line.
@@ -268,9 +275,9 @@ pub struct RawQueueHdr {
 }
 
 /// Rings that found a consumer armed (a wake was actually sent).
-pub static RING_WOKE: AtomicU64 = AtomicU64::new(0);
+pub static RING_WOKE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Rings that found no consumer armed (the entry was queued, nobody woken).
-pub static RING_NO_WAITER: AtomicU64 = AtomicU64::new(0);
+pub static RING_NO_WAITER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 impl RawQueueHdr {
     /// Construct a new raw queue header.
@@ -343,6 +350,18 @@ impl RawQueueHdr {
             .store(if waiting { CONSUMER_WAITING } else { 0 }, Ordering::SeqCst);
     }
 
+    /// Arm for a sleep on `bell == b`, `b` read before this call.
+    #[inline]
+    fn consumer_arm(&self, b: u64) {
+        let w = ((b as u32) << 1) | CONSUMER_WAITING;
+        // loom 0.7.3 can order this store before an earlier concurrent RMW (the arming thread then
+        // reads the RMW's value back); a swap is equivalent and keeps the model coherent.
+        #[cfg(loom)]
+        self.consumer_waiting.swap(w, Ordering::SeqCst);
+        #[cfg(not(loom))]
+        self.consumer_waiting.store(w, Ordering::SeqCst);
+    }
+
     /// Consume the consumer's armed flag, reporting whether it was set.
     ///
     /// The mirror of [RawQueueHdr::take_submitter_waiting], and for the same reason: a consumer
@@ -360,11 +379,26 @@ impl RawQueueHdr {
     /// consumer that arms after this load has yet to read `bell`, which this side has already
     /// bumped.
     #[inline]
-    fn take_consumer_waiting(&self) -> bool {
-        if self.consumer_waiting.load(Ordering::SeqCst) == 0 {
-            return false;
+    fn take_consumer_waiting(&self, bumped_to: u64) -> bool {
+        loop {
+            let w = self.consumer_waiting.load(Ordering::SeqCst);
+            if w == 0 {
+                return false;
+            }
+            let armed_at = w >> 1;
+            let ahead = (bumped_to as u32 & 0x7fffffff).wrapping_sub(armed_at) & 0x7fffffff;
+            // An arm that read our bump is not ours to take: that consumer saw our entry.
+            if armed_at != 0 && (ahead == 0 || ahead >= 1 << 30) {
+                return false;
+            }
+            if self
+                .consumer_waiting
+                .compare_exchange(w, 0, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return true;
+            }
         }
-        self.consumer_waiting.swap(0, Ordering::SeqCst) != 0
     }
 
     #[inline]
@@ -475,9 +509,9 @@ impl RawQueueHdr {
 
     #[inline]
     fn ring<R: Fn(&AtomicU64)>(&self, ring: R) {
-        self.bell.fetch_add(1, Ordering::SeqCst);
+        let bumped_to = self.bell.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         sc_fence();
-        if self.take_consumer_waiting() {
+        if self.take_consumer_waiting(bumped_to) {
             RING_WOKE.fetch_add(1, Ordering::Relaxed);
             ring(&self.bell.0)
         } else {
@@ -554,7 +588,7 @@ impl RawQueueHdr {
             // (Found via the pager SyncRegion wedge, syncwedge-0910.md: both queue consumers
             // parked over visible turn-valid entries, healed by any single wake.)
             let b = self.bell.load(Ordering::SeqCst);
-            self.consumer_set_waiting(true);
+            self.consumer_arm(b);
             sc_fence();
             if self.is_empty(b, t) || !self.is_turn(t, item) {
                 wait(&self.bell.0, b);
@@ -595,7 +629,7 @@ impl RawQueueHdr {
         // operations; past that a tail-derived value never matches bell, the sleep returns
         // immediately every time, and the caller spins instead of blocking.
         let b = self.bell.load(Ordering::SeqCst);
-        self.consumer_set_waiting(true);
+        self.consumer_arm(b);
         sc_fence();
         (&self.bell.0, b)
     }
@@ -630,7 +664,7 @@ impl RawQueueHdr {
         *waiter = (Some(&self.bell.0), b);
         if self.is_empty(b, t) || !self.is_turn(t, item) {
             if sleep {
-                self.consumer_set_waiting(true);
+                self.consumer_arm(b);
                 sc_fence();
                 // Keep the PRE-arm `b` as the sleep value; re-load only to detect readiness.
                 // Sleeping on the post-arm value re-opens the one-ring hole closed in
@@ -1196,6 +1230,19 @@ mod tests {
 
         let (word, value) = qh.setup_send_sleep_simple();
         assert_eq!(word.load(Ordering::SeqCst), value);
+    }
+
+    /// A producer that reaches its take only after the consumer drained its entry and re-armed
+    /// must leave that arm for the next producer, or the consumer parks with nobody to ring.
+    #[test]
+    fn late_take_leaves_a_newer_arm() {
+        let qh = RawQueueHdr::new(4, std::mem::size_of::<QueueEntry<u32>>());
+        let bumped_to = qh.bell.fetch_add(1, Ordering::SeqCst) + 1;
+        let (_, b) = qh.setup_rec_sleep_simple();
+        assert!(!qh.take_consumer_waiting(bumped_to));
+        let next = qh.bell.fetch_add(1, Ordering::SeqCst) + 1;
+        assert!(next != b && qh.take_consumer_waiting(next));
+        assert!(!qh.take_consumer_waiting(next));
     }
 
     /// With space available there is nothing to wait for, so arming must produce a predicate that

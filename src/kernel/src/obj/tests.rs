@@ -1169,3 +1169,57 @@ fn phys_mapping_over_absent_meta_page() {
         extcount: 0,
     }));
 }
+
+fn assert_page_count_exact(pt: &mut crate::obj::pagetables::ObjectPageTable) {
+    let len = pt.max_len();
+    let walked: usize = pt
+        .readmap(0, len)
+        .filter(|mi| !mi.is_empty())
+        .map(|mi| mi.len() / PAGE)
+        .sum();
+    assert_eq!(pt.count_pages(), walked);
+}
+
+/// The leaf counter behind `count_pages` must match a walk across COW sharing: whole shared tables
+/// (2 MiB-aligned copies, whole-object clones), page-level copies, and zeroing or writing after.
+#[twizzler_kernel_macros::kernel_test]
+fn page_count_matches_walk_across_cow() {
+    let src = create_blank_object();
+    let dest = create_blank_object();
+    for i in 0..8 {
+        src.write_at(&1u8, LARGE + i * 3 * PAGE).unwrap();
+        src.write_at(&1u8, 2 * LARGE + i * PAGE).unwrap();
+    }
+    src.copy_range(&dest, LARGE, LARGE, LARGE).unwrap();
+    src.copy_range(&dest, 2 * LARGE + PAGE, 3 * LARGE + PAGE, 4 * PAGE)
+        .unwrap();
+    assert_page_count_exact(&mut src.lock_page_tables());
+    assert_page_count_exact(&mut dest.lock_page_tables());
+    dest.write_at(&2u8, LARGE).unwrap();
+    dest.zero_range(LARGE + 3 * PAGE, 6 * PAGE).unwrap();
+    assert_page_count_exact(&mut dest.lock_page_tables());
+
+    let mut clone = src.cow_clone_page_tables().unwrap();
+    assert_page_count_exact(&mut clone);
+    clone.setup_zero_range(LARGE as u64, LARGE, true).unwrap();
+    assert_page_count_exact(&mut clone);
+    drop(clone);
+    assert_page_count_exact(&mut src.lock_page_tables());
+}
+
+/// COW into a destination that already holds pages, including where the source holds none.
+#[twizzler_kernel_macros::kernel_test]
+fn cow_copy_over_populated_destination() {
+    let src = create_blank_object();
+    let dest = create_blank_object();
+    for i in 0..4 {
+        src.write_at(&1u8, LARGE + i * PAGE).unwrap();
+        dest.write_at(&3u8, LARGE + (i + 2) * PAGE).unwrap();
+        dest.write_at(&3u8, 2 * LARGE + i * PAGE).unwrap();
+    }
+    src.copy_range(&dest, LARGE, LARGE, 2 * LARGE).unwrap();
+    assert_page_count_exact(&mut dest.lock_page_tables());
+    assert_eq!(dest.read_at::<u8>(LARGE + PAGE).unwrap(), 1);
+    assert_eq!(dest.read_at::<u8>(LARGE + 5 * PAGE).unwrap(), 0);
+    assert_eq!(dest.read_at::<u8>(2 * LARGE).unwrap(), 0);
+}

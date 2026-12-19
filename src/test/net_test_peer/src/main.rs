@@ -35,6 +35,7 @@ fn usage() -> ! {
         "usage: net_test_peer <mode> <addr:port> [arg]\n\
          modes:\n  \
            connect-idle <hold_ms>   connect, sit there without sending until closed (or hold_ms)\n  \
+           connect-reset <hold_ms>  connect-idle, but a reset during connect also counts\n  \
            connect-send <msg>       connect, send msg, close\n  \
            connect-echo <msg>       connect, send msg, read the echo back, close\n  \
            connect-drop <linger_ms> connect, send `bye`, drop the stream, then linger\n  \
@@ -75,6 +76,7 @@ fn main() -> ExitCode {
 
     let result = match mode {
         "connect-idle" => connect_idle(target, arg.parse().unwrap_or(500)),
+        "connect-reset" => connect_reset(target, arg.parse().unwrap_or(500)),
         "connect-send" => connect_send(target, arg, false),
         "connect-echo" => connect_send(target, arg, true),
         "connect-drop" => connect_drop(target, arg.parse().unwrap_or(2000)),
@@ -181,6 +183,16 @@ fn connect_idle(target: &str, hold_ms: u64) -> std::io::Result<()> {
     }
     drop(stream);
     Ok(())
+}
+
+/// `connect_idle` against a listener that is dropped without accepting. The parent drops it as
+/// soon as the handshake completes on its side, so the reset can arrive before `connect` has
+/// returned here, and `connect` then reports it.
+fn connect_reset(target: &str, hold_ms: u64) -> std::io::Result<()> {
+    match connect_idle(target, hold_ms) {
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+        r => r,
+    }
 }
 
 fn connect_send(target: &str, msg: &str, expect_echo: bool) -> std::io::Result<()> {

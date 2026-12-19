@@ -1200,7 +1200,7 @@ fn dropping_a_listener_resets_what_it_never_accepted() {
     let listener = TcpListener::bind("0.0.0.0:7733").expect("bind");
     let peer = spawn_peer(
         "10.0.2.135",
-        "connect-idle",
+        "connect-reset",
         "10.0.2.100:7733",
         &RESET_HOLD_MS.to_string(),
     );
@@ -1209,7 +1209,7 @@ fn dropping_a_listener_resets_what_it_never_accepted() {
     twizzler_rt_abi::fd::twz_rt_fd_close(kq);
     assert!(ready, "the peer never connected");
     drop(listener);
-    expect_peer_ok(peer, "connect-idle against a dropped listener");
+    expect_peer_ok(peer, "connect-reset against a dropped listener");
 }
 
 /// The same for a datagram socket.

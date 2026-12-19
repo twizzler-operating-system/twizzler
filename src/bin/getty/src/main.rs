@@ -222,23 +222,28 @@ fn main() {
         })
         .unwrap();
 
-    let _ = std::thread::Builder::new()
-        .name("pty-resize".into())
-        .spawn(move || loop {
-            // Fallback for terminals that ignored mode 2048 above: poll for the size, since nothing
-            // else will tell us it changed. A terminal that does support it has already reported in
-            // by now and will keep doing so on its own, so stop querying and leave the line quiet.
-            std::thread::sleep(std::time::Duration::from_secs(3));
-            if INBAND_RESIZE.load(Ordering::Relaxed) {
-                return;
-            }
-            twizzler_abi::syscall::sys_kernel_console_write(
-                twizzler_abi::syscall::KernelConsoleSource::Console,
-                b"\x1b[18t",
-                KernelConsoleWriteFlags::empty(),
-            );
-        })
-        .unwrap();
+    // An autostart run is unattended: a captured log never answers, so the query would repeat for
+    // the whole run.
+    if autostart.is_none() {
+        let _ = std::thread::Builder::new()
+            .name("pty-resize".into())
+            .spawn(move || loop {
+                // Fallback for terminals that ignored mode 2048 above: poll for the size, since
+                // nothing else will tell us it changed. A terminal that does support it has
+                // already reported in by now and will keep doing so on its own, so stop querying
+                // and leave the line quiet.
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                if INBAND_RESIZE.load(Ordering::Relaxed) {
+                    return;
+                }
+                twizzler_abi::syscall::sys_kernel_console_write(
+                    twizzler_abi::syscall::KernelConsoleSource::Console,
+                    b"\x1b[18t",
+                    KernelConsoleWriteFlags::empty(),
+                );
+            })
+            .unwrap();
+    }
 
     let pty_id = pty.id();
     if let Some(autostart) = autostart {

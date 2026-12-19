@@ -139,35 +139,53 @@ pub struct Vec<T: Invariant, Alloc: Allocator> {
 #[derive(Clone)]
 pub struct VecObjectAlloc;
 
+// Every object starts at the same address modulo 1 GiB, and vectors at equal offsets accessed
+// together run much slower on some CPUs (AMD Zen 3). Start each new vector's data at one of
+// VEC_COLOURS 1 MiB steps; an existing vector keeps its start.
+const VEC_COLOURS: usize = 16;
+const VEC_COLOUR_STEP: usize = 1 << 20;
+static VEC_COLOUR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+impl VecObjectAlloc {
+    fn place(
+        &self,
+        start: Option<u64>,
+        size: usize,
+        align: usize,
+    ) -> std::result::Result<GlobalPtr<u8>, AllocError> {
+        let start = start.map(|s| s as usize).unwrap_or_else(|| {
+            let c = VEC_COLOUR.fetch_add(1, core::sync::atomic::Ordering::Relaxed) % VEC_COLOURS;
+            (NULLPAGE_SIZE * 2 + c * VEC_COLOUR_STEP).next_multiple_of(align)
+        });
+        // 2 for metadata pages at the top
+        if start + size > MAX_SIZE - NULLPAGE_SIZE * 2 {
+            return Err(AllocError);
+        }
+        let obj = twizzler_rt_abi::object::twz_rt_get_object_handle((self as *const Self).cast())
+            .unwrap();
+        Ok(GlobalPtr::new(obj.id(), start as u64))
+    }
+}
+
 impl Allocator for VecObjectAlloc {
     fn alloc(
         &self,
         layout: Layout,
     ) -> std::result::Result<crate::ptr::GlobalPtr<u8>, std::alloc::AllocError> {
-        // 1 for null page, 2 for metadata pages, 1 for base
-        if layout.size() > MAX_SIZE - NULLPAGE_SIZE * 4 {
-            return Err(std::alloc::AllocError);
-        }
-        let obj = twizzler_rt_abi::object::twz_rt_get_object_handle((self as *const Self).cast())
-            .unwrap();
-        Ok(GlobalPtr::new(obj.id(), (NULLPAGE_SIZE * 2) as u64))
+        self.place(None, layout.size(), layout.align())
     }
 
     unsafe fn dealloc(&self, _ptr: crate::ptr::GlobalPtr<u8>, _layout: Layout) {}
 
     unsafe fn realloc(
         &self,
-        _ptr: GlobalPtr<u8>,
-        _layout: Layout,
+        ptr: GlobalPtr<u8>,
+        layout: Layout,
         newsize: usize,
     ) -> std::result::Result<GlobalPtr<u8>, AllocError> {
-        // 1 for null page, 2 for metadata pages, 1 for base
-        if newsize > MAX_SIZE - NULLPAGE_SIZE * 4 {
-            return Err(std::alloc::AllocError);
-        }
-        let obj = twizzler_rt_abi::object::twz_rt_get_object_handle((self as *const Self).cast())
-            .unwrap();
-        Ok(GlobalPtr::new(obj.id(), (NULLPAGE_SIZE * 2) as u64))
+        // An empty vector's null InvPtr resolves to offset 0 of this object, not a null GlobalPtr.
+        let start = (layout.size() > 0).then(|| ptr.offset());
+        self.place(start, newsize, layout.align())
     }
 }
 

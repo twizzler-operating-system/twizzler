@@ -22,7 +22,7 @@ mod queue;
 mod sender_queue;
 
 pub use callback_queue::CallbackQueueReceiver;
-pub use queue::{Queue, QueueBase, QueueError, ReceiveFlags, SubmissionFlags};
+pub use queue::{Queue, QueueBase, QueueError, ReceiveFlags, Ring, SubmissionFlags};
 pub use sender_queue::QueueSender;
 /// Ring accounting from the raw queue, re-exported so consumers of this crate can report it
 /// without depending on `twizzler-queue-raw` directly.

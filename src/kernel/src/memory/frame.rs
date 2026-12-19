@@ -1606,7 +1606,11 @@ static BACKGROUND_ZERO_INDEX: AtomicUsize = AtomicUsize::new(0);
 const MAX_BACKGROUND_ZERO_ITER: usize = 4;
 
 pub fn background_zero_iter() -> bool {
-    if needs_reschedule(false) || is_low_mem() {
+    // Low memory is not work: report none so the caller parks instead of spinning.
+    if is_low_mem() {
+        return false;
+    }
+    if needs_reschedule(false) {
         return true;
     }
     // `None` (another thread mid-pass) reads as "nothing for me to do" here, which is what it is:

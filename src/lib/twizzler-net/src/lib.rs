@@ -14,7 +14,7 @@ pub use server::{NetServer, NetServerRxToken, NetServerTxToken};
 // Re-exported for the engine's POLLPROBE line: this compartment's own copy of the ring-wake
 // counters (statics are per-compartment). `RING_NO_WAITER` climbing during a stall while the
 // consumer's kernel row says it is parked armed is the wake-skip arm of the missed-wake split.
-pub use twizzler_queue::{RING_NO_WAITER, RING_WOKE};
+pub use twizzler_queue::{Ring, RING_NO_WAITER, RING_WOKE};
 
 pub type PacketNum = u32;
 

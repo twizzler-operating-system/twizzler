@@ -556,7 +556,11 @@ impl ReferenceRuntime {
             let __t0 = std::time::Instant::now();
             let __r0 = std::time::SystemTime::now();
             slept = !wps.is_empty() || timeout.is_some();
-            let __res = sys_thread_sync(wps, timeout);
+            let __res = if timeout.is_some_and(|t| t.is_zero()) {
+                Err(TwzError::TIMED_OUT)
+            } else {
+                sys_thread_sync(wps, timeout)
+            };
             let __slept = __t0.elapsed();
             // Age of the last read-readiness rising edge at the moment this sleep returned:
             // isolates the kernel wake+schedule hop from kevent's post-wake bookkeeping (UDPRISE
@@ -641,9 +645,10 @@ impl ReferenceRuntime {
             // this compartment (net_*_within retries on a 2s slice). Fire the engine probe here so
             // the stall window carries ring-word samples -- POLLPROBE otherwise prints on
             // power-of-two call counts, which a stalled compartment stops reaching. Diag-gated
-            // inside pollprobe; a healthy run's waits resolve in microseconds and never take this.
+            // like pollprobe, since an idle event loop with a long timeout takes this every pass.
             if matches!(__res, Err(TwzError::TIMED_OUT))
                 && timeout.is_some_and(|t| t.as_millis() >= 1000)
+                && twizzler_net::diag_enabled("net")
             {
                 // Both clocks, so a timeout that fired early says whether the thread's monotonic
                 // clock and the wall clock agree about how long it actually slept.

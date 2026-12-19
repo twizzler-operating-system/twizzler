@@ -8,8 +8,7 @@ use std::{
 };
 
 use smoltcp::{
-    phy::{Device, RxToken},
-    time::Instant,
+    phy::RxToken,
     wire::{ArpPacket, EthernetAddress, EthernetFrame, EthernetProtocol, Ipv4Packet, Ipv6Packet},
 };
 use twizzler_abi::syscall::{sys_thread_sync, ThreadSync, ThreadSyncWake};
@@ -259,7 +258,7 @@ fn client_thread(weak: Weak<Client>) {
         );
 
         let mut ep = client.ep.lock().unwrap();
-        while let Some((rx, _tx)) = ep.receive(Instant::now()) {
+        while let Some(rx) = ep.receive_frame() {
             let packet = rx.packet;
             rx.consume(|buf| {
                 let dest = classify(buf, &local_macs);

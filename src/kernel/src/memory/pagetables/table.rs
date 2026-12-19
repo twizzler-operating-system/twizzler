@@ -145,6 +145,24 @@ impl Table {
             && ((entry.is_huge() && Self::can_map_at_level(level)) || level == Self::last_level())
     }
 
+    /// Leaf pages under this table, in 4 KiB units.
+    fn leaf_units(&self, level: usize) -> usize {
+        if level == Self::last_level() || self.read_count() == 0 {
+            return self.read_count();
+        }
+        let units = Self::level_to_page_size(level) / Self::level_to_page_size(Self::last_level());
+        (0..Self::PAGE_TABLE_ENTRIES)
+            .map(|i| {
+                if Self::entry_is_leaf(&self[i], level) {
+                    units
+                } else {
+                    self.next_table(i)
+                        .map_or(0, |t| t.leaf_units(Self::next_level(level)))
+                }
+            })
+            .sum()
+    }
+
     fn update_entry(
         &mut self,
         consist: &mut Consistency,
@@ -286,6 +304,9 @@ impl Table {
             consist.free_frame(large_frame);
         }
         next_table.set_count(Table::PAGE_TABLE_ENTRIES);
+        // The children bypass `update_entry`; credit them so the split nets to zero.
+        let units = Self::level_to_page_size(level) / Self::level_to_page_size(Self::last_level());
+        consist.add_page_delta(units as isize);
 
         let new_entry = Entry::new(new_table_frame.start_address(), EntryFlags::intermediate());
         self.update_entry(consist, index, new_entry, vaddr, true, level);
@@ -627,7 +648,7 @@ impl Table {
             let src_entry = &mut self[src_index];
 
             if !src_entry.is_present() {
-                assert!(!dest[dst_index].is_present());
+                // Whatever dest still holds here was zeroed by the caller (`copy_range`, `Discard`).
                 *src_cursor = src_cursor.advance_until_empty(Self::level_to_page_size(level));
                 *dst_cursor = dst_cursor.advance_until_empty(Self::level_to_page_size(level));
                 continue;
@@ -677,6 +698,11 @@ impl Table {
                 continue;
             }
 
+            if dest[dst_index].is_present() {
+                let size = Self::level_to_page_size(level);
+                let cursor = MappingCursor::new(dst_cursor.start(), size);
+                dest.unmap(consist, cursor, level, fa, &mut None)?;
+            }
             let src_flags = src_entry.flags();
             let src_addr = src_entry.addr(level);
             let src_frame = get_frame(src_addr).unwrap();
@@ -708,6 +734,13 @@ impl Table {
                 true,
                 level,
             );
+            // A shared table is no leaf change to `update_entry`, but dest gains every leaf in it.
+            if !Self::entry_is_leaf(&self[src_index], level) {
+                let units = self
+                    .next_table(src_index)
+                    .map_or(0, |t| t.leaf_units(Self::next_level(level)));
+                consist.add_page_delta(units as isize);
+            }
 
             *src_cursor = src_cursor.advance_until_empty(Self::level_to_page_size(level));
             *dst_cursor = dst_cursor.advance_until_empty(Self::level_to_page_size(level));

@@ -318,3 +318,45 @@ impl Park {
         self.cv.notify_all();
     }
 }
+
+/// A producer that bumps `bell` and is delayed before taking the arm must not strand a consumer
+/// that drained its entry, re-armed, and parked in the meantime.
+///
+/// The late take used to clear that fresh arm and wake nobody; the consumer then parked on the
+/// unchanged bell with the flag clear, and the next submission skipped the wake.
+#[test]
+fn late_take_does_not_strand_a_parked_consumer() {
+    loom::model(|| {
+        let hdr = Arc::new(RawQueueHdr::new(1, 8));
+        let park = Arc::new(Park::new());
+
+        let producer = {
+            let (hdr, park) = (hdr.clone(), park.clone());
+            loom::thread::spawn(move || {
+                hdr.ring(|w| park.ring(w));
+                hdr.ring(|w| park.ring(w));
+            })
+        };
+
+        let pending = || {
+            !hdr.is_empty(
+                hdr.bell.load(Ordering::SeqCst),
+                hdr.tail.load(Ordering::SeqCst),
+            )
+        };
+        let mut got = 0;
+        while got < 2 {
+            if pending() {
+                hdr.advance_tail(|_| {});
+                got += 1;
+                continue;
+            }
+            let (word, value) = hdr.setup_rec_sleep_simple();
+            if !pending() {
+                park.wait(word, value);
+            }
+        }
+
+        producer.join().unwrap();
+    });
+}

@@ -287,12 +287,27 @@ pub struct Mutex<T> {
     /// path can stamp it; diagnostic-only, and a racing reader can see a stamp one acquisition
     /// stale.
     locked_at: AtomicPtr<Location<'static>>,
+    /// Whether `release` hands the lock to a waiter, or frees it and wakes one to retry.
+    handoff: bool,
 }
 
 impl<T> Mutex<T> {
     /// Create a new mutex, moving data `T` into it.
     pub const fn new(data: T) -> Self {
+        Self::with_handoff(data, true)
+    }
+
+    /// A mutex whose release frees the lock and wakes one waiter to retry, so running threads may
+    /// take it first. For short critical sections that many threads cross: a hand-off leaves the
+    /// lock owned by a thread that is not running yet, and once a queue forms every acquisition
+    /// costs a wake-up and two context switches. Waiters can be overtaken without bound.
+    pub const fn new_barging(data: T) -> Self {
+        Self::with_handoff(data, false)
+    }
+
+    const fn with_handoff(data: T, handoff: bool) -> Self {
         Self {
+            handoff,
             state: AtomicUsize::new(0),
             queue: Spinlock::new(SleepQueue {
                 queue: LinkedList::new(MutexLinkAdapter::NEW),
@@ -716,7 +731,15 @@ impl<T> Mutex<T> {
 
         let next = {
             let mut queue = self.queue.lock();
-            if let Some((thread, rest_pri)) = queue.pop_highest_priority() {
+            if !self.handoff {
+                // The woken waiter is still inside `lock`, charged a mutex count that defers its
+                // exit, so it will retry; its own release is what reaches the waiters behind it.
+                let next = queue.pop_highest_priority();
+                queue.owner = None;
+                queue.pri = next.as_ref().and_then(|(_, rest)| rest.clone());
+                self.state.store(0, Ordering::Release);
+                next.map(|(thread, _)| thread)
+            } else if let Some((thread, rest_pri)) = queue.pop_highest_priority() {
                 // Hand off ownership directly to the next waiter instead of releasing.
                 // This prevents the current thread from immediately re-acquiring and
                 // starving waiters (Bug #9 fairness fix).

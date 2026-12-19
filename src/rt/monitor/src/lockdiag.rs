@@ -18,10 +18,10 @@ use std::{
 };
 
 use happylock::{
-    collection::LockGuard,
+    collection::{LockGuard, RetryingLockCollection},
     lockable::{Lockable, RawLock, Sharable},
     rwlock::{RwLockReadGuard, RwLockWriteGuard},
-    LockCollection, RwLock, ThreadKey,
+    RwLock, ThreadKey,
 };
 use twizzler_abi::{klog_println, syscall::sys_thread_self_id};
 use twizzler_rt_abi::object::ObjID;
@@ -202,18 +202,18 @@ pub fn watched_write<'a, T>(
 
 #[track_caller]
 pub fn watched_lock_all<'a, L: Lockable>(
-    locks: &'a LockCollection<L>,
+    locks: &'a RetryingLockCollection<L>,
     key: ThreadKey,
 ) -> Watched<LockGuard<L::Guard<'a>>> {
-    watched_held(locks.lock(key), locks, unlock_write::<LockCollection<L>>)
+    watched_held(locks.lock(key), locks, unlock_write::<RetryingLockCollection<L>>)
 }
 
 #[track_caller]
 pub fn watched_read_all<'a, L: Sharable>(
-    locks: &'a LockCollection<L>,
+    locks: &'a RetryingLockCollection<L>,
     key: ThreadKey,
 ) -> Watched<LockGuard<L::ReadGuard<'a>>> {
-    watched_held(locks.read(key), locks, unlock_read::<LockCollection<L>>)
+    watched_held(locks.read(key), locks, unlock_read::<RetryingLockCollection<L>>)
 }
 
 /// Force-release every monitor lock this thread recorded, newest first, for a thread that is

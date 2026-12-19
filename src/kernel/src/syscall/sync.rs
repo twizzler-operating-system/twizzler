@@ -277,16 +277,14 @@ pub fn add_to_requeue(thread: ThreadRef) {
             let id = thread.objid();
             assert!(!thread.get_mutex_wait());
             let dev = thread.sched.irq_wake_ticks.load(Ordering::Relaxed) != 0;
-            let t = crate::interrupt::irqlat::start(dev);
-            crate::processor::sched::schedule_thread(thread);
             let requeue = get_requeue_list();
-            crate::interrupt::irqlat::seg(crate::interrupt::irqlat::Seg::Schedule, t);
             let t = crate::interrupt::irqlat::start(dev);
+            // Before the schedule, never after. The thread cannot leave this sleep until we
+            // schedule it, so an entry found now is for a wake that schedule delivers. One found
+            // afterwards can belong to its next sleep, as that sleep's only wake.
+            //
             // See `remove_from_requeue`: the removed reference must not be dropped under the
-            // spinlock. `schedule_thread` above returns early for an exiting thread
-            // without storing the one it was given, so a stale entry here can hold the
-            // last reference, and `Thread::drop` -> `IdCounter::release` takes a
-            // sleeping mutex.
+            // spinlock.
             let removed = {
                 let mut list = requeue.list.lock();
                 let removed = list.find_mut(&id).remove();
@@ -297,6 +295,9 @@ pub fn add_to_requeue(thread: ThreadRef) {
             };
             drop(removed);
             crate::interrupt::irqlat::seg(crate::interrupt::irqlat::Seg::RequeueRemove, t);
+            let t = crate::interrupt::irqlat::start(dev);
+            crate::processor::sched::schedule_thread(thread);
+            crate::interrupt::irqlat::seg(crate::interrupt::irqlat::Seg::Schedule, t);
             return;
         }
         // Token won but the thread is not parked: it is somewhere between commit and the
@@ -928,6 +929,9 @@ pub(crate) fn wake_parked(thread: ThreadRef) {
 fn simple_timed_sleep(timeout: &&mut Duration) {
     let thread = current_thread_ref().unwrap();
     thread.set_sync_sleep();
+    // Critical from registration to release: a thread that exits in between leaves its entry, and
+    // the reference in it, to fire in the timer interrupt, where `Thread::drop` may not run.
+    let guard = thread.enter_critical();
     let timeout_key = crate::clock::register_timeout_callback(
         // TODO: fix all our time types
         timeout.as_nanos() as u64,
@@ -935,7 +939,6 @@ fn simple_timed_sleep(timeout: &&mut Duration) {
         thread.clone(),
         thread.sync_sleep_gen(),
     );
-    let guard = thread.enter_critical();
     thread.set_sync_sleep_done();
     requeue_all();
     // requeue_all() above cannot rescue *us*: it skips any thread that is_critical(), and we
@@ -943,8 +946,10 @@ fn simple_timed_sleep(timeout: &&mut Duration) {
     // set_sync_sleep_done() above, that wakeup has already happened and blocking on it now
     // would mean sleeping until some unrelated requeue_all() came along. block_or_claim closes
     // the lost-wake class: see its doc.
-    block_or_claim(&thread, guard);
-    let _guard = thread.enter_critical();
+    let _guard = crate::interrupt::with_disabled(|| {
+        block_or_claim(&thread, guard);
+        thread.enter_critical()
+    });
     // Before anything else, and before releasing the key: retiring the token is the only thing that
     // stops a callback already past `soft_advance`, and it has to happen while the sleep flags are
     // still ours to protect.
@@ -1032,10 +1037,11 @@ fn optimized_single_sleep_timed(
     thread.end_sync_sleep();
     thread.reset_sync_sleep();
     thread.reset_sync_sleep_done();
+    // Before the guard goes: see simple_timed_sleep.
+    timeout_key.release();
     drop(_guard);
     undo_sleep(&se);
     remove_from_requeue(&thread);
-    timeout_key.release();
     if thread.take_sync_timed_out() {
         (Ok(0), Err(GenericError::TimedOut.into()))
     } else {
@@ -1059,6 +1065,8 @@ pub fn optimized_single_wake(op: ThreadSyncWake) -> Result<usize> {
 }
 
 fn do_sys_thread_sync(ops: &mut [ThreadSync], timeout: Option<&mut Duration>) -> Result<usize> {
+    // A zero timeout never blocks or arms a timer; the round still arms and undoes the words.
+    let zero = timeout.as_deref().is_some_and(Duration::is_zero);
     if let Some(ref timeout) = timeout {
         log::trace!(
             "{}: simple timed sleep ({} ms)",
@@ -1066,12 +1074,14 @@ fn do_sys_thread_sync(ops: &mut [ThreadSync], timeout: Option<&mut Duration>) ->
             timeout.as_millis()
         );
         if ops.is_empty() {
-            simple_timed_sleep(timeout);
+            if !zero {
+                simple_timed_sleep(timeout);
+            }
             return Ok(0);
         }
     }
 
-    if ops.len() == 1 {
+    if ops.len() == 1 && !zero {
         match &mut ops[0] {
             ThreadSync::Sleep(thread_sync_sleep, res) => match timeout {
                 None => {
@@ -1166,7 +1176,7 @@ fn do_sys_thread_sync(ops: &mut [ThreadSync], timeout: Option<&mut Duration>) ->
     let prep_done = trace_now();
     let thread = current_thread_ref().unwrap();
     assert!(!thread.mutex_link.is_linked());
-    let should_sleep = unsleeps.len() == num_sleepers && num_sleepers > 0;
+    let should_sleep = unsleeps.len() == num_sleepers && num_sleepers > 0 && !zero;
     let (timeout_key, _guard) = {
         let guard = thread.enter_critical();
         thread.take_sync_timed_out();
@@ -1242,16 +1252,16 @@ fn do_sys_thread_sync(ops: &mut [ThreadSync], timeout: Option<&mut Duration>) ->
     thread.end_sync_sleep();
     thread.reset_sync_sleep();
     thread.reset_sync_sleep_done();
+    // Before the guard goes: see simple_timed_sleep.
+    if let Some(tk) = timeout_key {
+        tk.release();
+    }
     drop(_guard);
     for op in &unsleeps {
         undo_sleep(op);
     }
     remove_from_requeue(&thread);
     drop(unsleeps);
-
-    if let Some(tk) = timeout_key {
-        tk.release();
-    }
     let was_timedout = thread.take_sync_timed_out();
     let done = trace_now();
     log::trace!(
@@ -1265,7 +1275,7 @@ fn do_sys_thread_sync(ops: &mut [ThreadSync], timeout: Option<&mut Duration>) ->
         woke_up - prep_done,
         done - woke_up
     );
-    if was_timedout && ready_count == 0 {
+    if (was_timedout || (zero && num_sleepers > 0)) && ready_count == 0 {
         Err(GenericError::TimedOut.into())
     } else {
         Ok(ready_count)
@@ -1491,6 +1501,16 @@ pub fn sys_thread_sync(ops: &mut [ThreadSync], timeout: Option<&mut Duration>) -
         if let Some(ready) = ready_before_round(ops) {
             thread.maybe_exit();
             return Ok(ready);
+        }
+        // A zero timeout is a readiness check, and every word was just read not ready.
+        if timeout.as_deref().is_some_and(Duration::is_zero)
+            && !ops.is_empty()
+            && ops.iter().all(
+                |op| matches!(op, ThreadSync::Sleep(s, _) if sleep_word_ready(s) == Some(false)),
+            )
+        {
+            thread.maybe_exit();
+            return Err(GenericError::TimedOut.into());
         }
     }
     thread.sync_links.reserve(ops.len(), thread);

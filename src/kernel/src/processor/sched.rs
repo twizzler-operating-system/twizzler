@@ -2334,7 +2334,10 @@ pub fn schedule_resched() {
     // set when it cannot act on it, for exactly this reason, so the mark is taken at the first
     // moment the thread is not critical. This is the request side of that same fix.
     let cannot_tell = cur.is_some_and(|t| t.is_critical());
-    if is_idle || cannot_tell || needs_reschedule(true) {
+    // A force-exit is only taken at a poll point, and a thread running alone in user mode reaches
+    // none: without this it runs on until something else happens to reschedule its cpu.
+    let must_exit = cur.is_some_and(|t| t.exit_deliverable());
+    if is_idle || cannot_tell || must_exit || needs_reschedule(true) {
         schedule_mark_preempt();
     } else if cp.rq.wake_pending() && !cp.is_bsp() {
         crate::clock::schedule_oneshot_tick(WAKE_GRAN_TICKS);

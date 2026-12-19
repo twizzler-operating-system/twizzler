@@ -8,7 +8,7 @@ use compartment::{
     COMP_THREAD_CAN_EXIT,
 };
 use dynlink::compartment::MONITOR_COMPARTMENT_ID;
-use happylock::{LockCollection, RwLock, ThreadKey};
+use happylock::{collection::RetryingLockCollection, RwLock, ThreadKey};
 use monitor_api::{
     CompartmentFlags, MappedObjectAddrs, MonitorCompControlCmd, PostSignalFlags,
     RuntimeThreadControl, SharedCompConfig, TlsTemplateInfo, ADJACENT_ENTRY_LEN,
@@ -63,7 +63,9 @@ pub(crate) fn reentrant_key() -> Result<ThreadKey, TwzError> {
 /// and cleanup of objects and handles. There are also two hangle managers, for the monitor to hand
 /// out handles to libraries and compartments to callers.
 pub struct Monitor {
-    locks: LockCollection<MonitorLocks<'static>>,
+    /// Retrying rather than ordered: an ordered collection keeps its earlier locks while it waits
+    /// for a later one, and `dynlink` is held across page-ins whose pager thread needs `comp_mgr`.
+    locks: RetryingLockCollection<MonitorLocks<'static>>,
     /// The two locks a compartment-handle lookup actually touches.
     ///
     /// `lookup_compartment_id`, `lookup_compartment_named` and `get_compartment_handle` used
@@ -75,7 +77,7 @@ pub struct Monitor {
     /// A second collection is sound here for the same reason the first one is: happylock hands
     /// each thread a single key and `lock` consumes it, so no thread can hold two collections and
     /// no cycle exists to order.
-    comp_lookup: LockCollection<CompLookupLocks<'static>>,
+    comp_lookup: RetryingLockCollection<CompLookupLocks<'static>>,
     unmapper: OnceLock<Unmapper>,
     /// Management of address space.
     pub space: &'static Mutex<space::Space>,
@@ -213,7 +215,7 @@ impl Monitor {
 
         // Okay to call try_new here, since it's not many locks and only happens once.
         Self {
-            locks: LockCollection::try_new((
+            locks: RetryingLockCollection::try_new((
                 &*thread_mgr,
                 &*comp_mgr,
                 &*dynlink,
@@ -221,7 +223,8 @@ impl Monitor {
                 &*compartment_handles,
             ))
             .unwrap(),
-            comp_lookup: LockCollection::try_new((&*comp_mgr, &*compartment_handles)).unwrap(),
+            comp_lookup: RetryingLockCollection::try_new((&*comp_mgr, &*compartment_handles))
+                .unwrap(),
             unmapper: OnceLock::new(),
             space,
             thread_mgr,

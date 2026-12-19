@@ -4,7 +4,7 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-use fotcache::FotCache;
+use fotcache::{fast_clear, fast_lookup, fast_publish, FotCache};
 use handlecache::HandleCache;
 use tracing::warn;
 use twizzler_abi::syscall::{
@@ -122,7 +122,9 @@ impl ReferenceRuntime {
     ///
     /// Called with the manager mutex dropped and every key already marked in-flight, so a
     /// concurrent map of the same object waits for the unmap instead of racing it.
-    fn finish_unmaps(&self, keys: Vec<ObjectMapKey>) {
+    fn finish_unmaps(&self, pending: PendingUnmaps) {
+        let PendingUnmaps { keys, drops } = pending;
+        drop(drops);
         if keys.is_empty() {
             return;
         }
@@ -214,15 +216,10 @@ impl ReferenceRuntime {
     }
 
     pub fn update_handle(&self, handle: *mut object_handle) -> Result<()> {
-        sys_map_ctrl(
-            unsafe { &*handle }.start.cast(),
-            MAX_SIZE,
-            MapControlCmd::Update,
-            0,
-        )?;
-        unsafe { &*(&*handle).runtime_info.cast::<RuntimeHandleInfo>() }
-            .fot_cache
-            .clear();
+        let handle = unsafe { &*handle };
+        sys_map_ctrl(handle.start.cast(), MAX_SIZE, MapControlCmd::Update, 0)?;
+        fast_clear(handle.start as usize / MAX_SIZE);
+        drop(unsafe { &*handle.runtime_info.cast::<RuntimeHandleInfo>() }.fot_cache.take());
         Ok(())
     }
 
@@ -231,7 +228,10 @@ impl ReferenceRuntime {
         let rhi = unsafe { (*handle).runtime_info.cast::<RuntimeHandleInfo>() };
         if unsafe { (*rhi).exclusive } {
             let slot = unsafe { (*handle).start } as usize / MAX_SIZE;
+            fast_clear(slot);
+            let drops = unsafe { (*rhi).fot_cache.take() };
             free_runtime_info(rhi);
+            drop(drops);
             let _ = monitor_api::monitor_rt_object_unmap_slot(slot)
                 .inspect_err(|e| warn!("failed to unmap slot {}: {}", slot, e));
             return;
@@ -447,6 +447,12 @@ impl ReferenceRuntime {
         unsafe { &*handle.runtime_info.cast::<RuntimeHandleInfo>() }
             .fot_cache
             .insert(idx, map_flags, res_handle.clone());
+        fast_publish(
+            handle.start as usize / MAX_SIZE,
+            idx,
+            map_flags,
+            res_handle.start(),
+        );
         Ok(res_handle)
     }
 
@@ -457,22 +463,23 @@ impl ReferenceRuntime {
         _valid_len: usize,
         flags: MapFlags,
     ) -> *mut u8 {
-        let mut mgr = self.object_manager.lock();
-        let cached = mgr.get_handle(ptr);
-        let pending = mgr.begin_unmaps();
-        drop(mgr);
-        self.finish_unmaps(pending);
-        if let Some(handle) = cached {
-            tracing::trace!("Resolving FOT local: {:x}", handle.id);
-            let rtinfo: *const RuntimeHandleInfo = handle.runtime_info.cast();
-            unsafe {
-                return (&*rtinfo)
-                    .fot_cache
-                    .resolve_cached_ptr(idx, flags)
-                    .unwrap_or(core::ptr::null_mut());
-            }
+        if let Some(res) = fast_lookup(ptr, idx, flags) {
+            return res;
         }
-        core::ptr::null_mut()
+        // The mutex keeps the source's runtime info alive; nothing is activated or cloned, since
+        // the caller holds no reference to give back.
+        let mgr = self.object_manager.lock();
+        let Some(handle) = mgr.peek_handle(ptr) else {
+            return core::ptr::null_mut();
+        };
+        let rtinfo = unsafe { &*handle.runtime_info.cast::<RuntimeHandleInfo>() };
+        match unsafe { rtinfo.fot_cache.resolve_cached_ptr(idx, flags) } {
+            Some(res) => {
+                fast_publish(ptr as usize / MAX_SIZE, idx, flags, res);
+                res
+            }
+            None => core::ptr::null_mut(),
+        }
     }
 
     pub fn map_two_objects(
@@ -497,6 +504,13 @@ impl ReferenceRuntime {
             .map(|(i, (id, flags))| new_object_handle(*id, base + i, *flags, true))
             .collect())
     }
+}
+
+/// Work for after the manager mutex is dropped: monitor unmaps, and handles taken out of freed or
+/// cleared FOT caches, whose release can take the mutex again.
+pub struct PendingUnmaps {
+    keys: Vec<ObjectMapKey>,
+    drops: Vec<ObjectHandle>,
 }
 
 /// A key for local (per-compartment) mappings of objects.
@@ -555,7 +569,7 @@ impl ObjectHandleManager {
     /// `many-extcount/round11`: slot 0x125 recorded `mapped -> comp-unmap requested -> count->0 ->
     /// unmapped`, and the thread still inside `RawFile::open` for that object read its meta page
     /// (`extcount`, meta+0x26) after the slot had gone.
-    pub fn begin_unmaps(&mut self) -> Vec<ObjectMapKey> {
+    pub fn begin_unmaps(&mut self) -> PendingUnmaps {
         let pending = self.cache.take_pending_unmaps();
         let mut claimed = Vec::with_capacity(pending.len());
         let mut deferred = Vec::new();
@@ -567,7 +581,10 @@ impl ObjectHandleManager {
             }
         }
         self.cache.requeue_unmaps(deferred);
-        claimed
+        PendingUnmaps {
+            keys: claimed,
+            drops: self.cache.take_drops(),
+        }
     }
 
     /// The handle for `key` if it is already mapped by this compartment.
@@ -588,6 +605,11 @@ impl ObjectHandleManager {
         let handle = new_object_handle(key.0, slot, key.1, false).into_raw();
         self.cache.insert(handle);
         ObjectHandle::from_raw(handle)
+    }
+
+    /// The handle mapped at `ptr`'s slot, active or queued, left as it is.
+    pub fn peek_handle(&self, ptr: *const u8) -> Option<object_handle> {
+        self.cache.peek_from_ptr(ptr)
     }
 
     /// Get an object handle from a pointer to within that object.

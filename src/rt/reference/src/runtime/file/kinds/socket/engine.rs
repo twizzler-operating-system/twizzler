@@ -44,7 +44,6 @@ use super::smoltcp::{SocketBuffer, RX_BUF_SIZE, TX_BUF_SIZE};
 
 pub struct Engine {
     pub(super) core: Arc<Mutex<Core>>,
-    waiter: Arc<Condvar>,
     notify: Arc<AtomicU64>,
     _polling_thread: JoinHandle<()>,
     nc_handle: Descriptor,
@@ -56,6 +55,55 @@ pub struct Engine {
 pub(crate) enum SockKind {
     Tcp,
     Udp,
+}
+
+/// What a blocked call waits for. `Core::unblocked` must be true whenever the call's closure would
+/// return something other than `WouldBlock`, or the call sleeps through its own event.
+#[derive(Clone, Copy)]
+pub(crate) enum Blocked {
+    Read(SocketHandle),
+    Write(SocketHandle),
+    Connect(SocketHandle),
+    Accept(u16),
+}
+
+struct Sleeper {
+    on: Blocked,
+    cv: Condvar,
+    /// Set when notified, cleared before each wait: one wake per sleep, not one per poll.
+    notified: AtomicBool,
+}
+
+/// Wakes owed by a `Core::poll`, made once `core` is released.
+#[derive(Default)]
+pub(crate) struct Deferred {
+    words: Vec<Arc<AtomicU64>>,
+    sleepers: Vec<Arc<Sleeper>>,
+    rings: Vec<twizzler_net::Ring>,
+}
+
+impl Deferred {
+    fn run(self) {
+        for s in &self.sleepers {
+            s.cv.notify_one();
+        }
+        for r in self.rings {
+            r.ring();
+        }
+        if !self.words.is_empty() {
+            let mut ops: Vec<ThreadSync> = self
+                .words
+                .iter()
+                .map(|w| {
+                    ThreadSync::new_wake(ThreadSyncWake::new(
+                        ThreadSyncReference::Virtual(&**w),
+                        usize::MAX,
+                    ))
+                })
+                .collect();
+            let _ = sys_thread_sync(&mut ops, None);
+        }
+    }
 }
 
 /// Identity of a readiness source. Usually one socket -- but a listener's is the OR over the
@@ -80,8 +128,7 @@ pub(crate) enum WaitKey {
 /// `!is_listening()`), which is what the old retire-on-first-connection branch in `poll` tested
 /// for. Those are maintenance, not readiness: advertising them makes a poller report readable while
 /// `accept()` finds nothing active, takes its repair branch, and blocks -- an outright hang, which
-/// is how this was found. The repair still happens, because a blocked `accept()` re-runs on every
-/// `Core::poll` condvar notify rather than waiting on these words.
+/// is how this was found. The repair still happens, in `reap_pending` on every `Core::poll`.
 ///
 /// Excluding SYN-RECEIVED is the handshake note. `is_active()` is already true there, which offers
 /// up a connection whose handshake has not finished; closing such a socket is unrecoverable, and
@@ -155,6 +202,8 @@ pub(crate) struct Core {
     /// Reused readiness-aggregation scratch for `poll` — it ran on every productive pass with a
     /// fresh alloc. Taken/returned around the borrow of `socketset`.
     agg_scratch: HashMap<WaitKey, (bool, bool)>,
+    /// Blocked calls, each on a condvar of its own.
+    sleepers: Vec<Arc<Sleeper>>,
     // Sockets waiting to be accepted -> their listener's group. Membership is also what selects
     // listener_socket_ready over can_recv/can_send.
     groups: HashMap<SocketHandle, u64>,
@@ -171,6 +220,8 @@ pub(crate) struct Core {
     /// "not present -> not ready" answer while making the common case a hash lookup instead of a
     /// walk of every socket.
     live: HashSet<SocketHandle>,
+    grave: Grave,
+    deferred: Deferred,
 }
 
 struct Listener {
@@ -187,29 +238,85 @@ struct Listener {
 /// would be aborted.
 const HALF_OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The remote endpoint and local port of a TCP connection request, if `frame` is one.
-fn tcp_syn(frame: &[u8]) -> Option<(IpEndpoint, u16)> {
+/// A TCP segment's (local, remote) endpoints, and whether it is a connection request.
+fn tcp_ends(frame: &[u8]) -> Option<(IpEndpoint, IpEndpoint, bool)> {
     let eth = EthernetFrame::new_checked(frame).ok()?;
-    let (src, payload): (IpAddress, &[u8]) = match eth.ethertype() {
+    let (src, dst, payload): (IpAddress, IpAddress, &[u8]) = match eth.ethertype() {
         EthernetProtocol::Ipv4 => {
             let ip = Ipv4Packet::new_checked(eth.payload()).ok()?;
             if ip.next_header() != IpProtocol::Tcp || ip.more_frags() || ip.frag_offset() != 0 {
                 return None;
             }
-            (ip.src_addr().into(), ip.payload())
+            (ip.src_addr().into(), ip.dst_addr().into(), ip.payload())
         }
         EthernetProtocol::Ipv6 => {
             let ip = Ipv6Packet::new_checked(eth.payload()).ok()?;
             if ip.next_header() != IpProtocol::Tcp {
                 return None;
             }
-            (ip.src_addr().into(), ip.payload())
+            (ip.src_addr().into(), ip.dst_addr().into(), ip.payload())
         }
         _ => return None,
     };
     let tcp = TcpPacket::new_checked(payload).ok()?;
-    (tcp.syn() && !tcp.ack()).then(|| (IpEndpoint::new(src, tcp.src_port()), tcp.dst_port()))
+    Some((
+        IpEndpoint::new(dst, tcp.dst_port()),
+        IpEndpoint::new(src, tcp.src_port()),
+        tcp.syn() && !tcp.ack(),
+    ))
 }
+
+/// The remote endpoint and local port of a TCP connection request, if `frame` is one.
+fn tcp_syn(frame: &[u8]) -> Option<(IpEndpoint, u16)> {
+    let (local, remote, syn) = tcp_ends(frame)?;
+    syn.then_some((remote, local.port))
+}
+
+/// Closed streams in TIME-WAIT, kept out of `socketset`: smoltcp scans the whole set for every
+/// inbound segment and every egress pass, and TIME-WAIT lasts 10 s. Only segments addressed to
+/// one of these, and its own timers, reach this set.
+struct Grave {
+    set: SocketSet<'static>,
+    by_ends: HashMap<(IpEndpoint, IpEndpoint), SocketHandle>,
+    /// Grave handle, port to return once closed, and its key in `by_ends`.
+    members: Vec<(SocketHandle, u16, (IpEndpoint, IpEndpoint))>,
+    /// When to next run the members' timers. Coarse on purpose: asking smoltcp for the exact
+    /// deadline would scan the grave on every pass.
+    next: Option<Instant>,
+    /// Ports of members dropped early (a SYN reused their 4-tuple), to return.
+    evicted: Vec<u16>,
+}
+
+const GRAVE_TICK: Duration = Duration::from_millis(500);
+
+impl Grave {
+    fn new() -> Self {
+        Self {
+            set: SocketSet::new(Vec::new()),
+            by_ends: HashMap::new(),
+            members: Vec::new(),
+            next: None,
+            evicted: Vec::new(),
+        }
+    }
+
+    /// A SYN reusing a member's 4-tuple starts a new connection, as TIME-WAIT allows: the member
+    /// goes without a reset, which the peer would apply to the new connection.
+    fn evict(&mut self, ends: &(IpEndpoint, IpEndpoint)) {
+        let Some(h) = self.by_ends.remove(ends) else {
+            return;
+        };
+        self.set.remove(h);
+        if let Some(i) = self.members.iter().position(|m| m.0 == h) {
+            self.evicted.push(self.members.swap_remove(i).1);
+        }
+        GRAVE_DUE.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Set when the grave's timers have run or a member was evicted: `check_tracking` then reaps it.
+/// Reaping walks every member, so it is not done on every pass.
+static GRAVE_DUE: AtomicBool = AtomicBool::new(false);
 
 /// Called with each inbound frame before smoltcp processes it. smoltcp has no accept queue -- a
 /// listening socket becomes the connection -- so a SYN for a bound port gets a listening socket
@@ -278,6 +385,7 @@ impl IfaceSet {
     fn poll(
         &mut self,
         socketset: &mut SocketSet<'static>,
+        grave: &mut Grave,
         admit: &mut dyn FnMut(&[u8], &mut SocketSet<'static>) -> bool,
     ) -> bool {
         let mut ready = false;
@@ -295,7 +403,16 @@ impl IfaceSet {
                     self.device.drop_rx();
                     continue;
                 }
-                match iface.poll_ingress_single(now, &mut self.device, socketset) {
+                let buried = match (!grave.members.is_empty()).then(|| tcp_ends(frame)).flatten() {
+                    Some((l, r, false)) => grave.by_ends.contains_key(&(l, r)),
+                    Some((l, r, true)) => {
+                        grave.evict(&(l, r));
+                        false
+                    }
+                    None => false,
+                };
+                let set = if buried { &mut grave.set } else { &mut *socketset };
+                match iface.poll_ingress_single(now, &mut self.device, set) {
                     PollIngressSingleResult::None => break,
                     PollIngressSingleResult::PacketProcessed => {}
                     PollIngressSingleResult::SocketStateChanged => ready = true,
@@ -305,6 +422,11 @@ impl IfaceSet {
                 == PollResult::SocketStateChanged
             {
                 ready = true;
+            }
+            if grave.next.is_some_and(|t| t <= now) {
+                iface.poll_egress(now, &mut self.device, &mut grave.set);
+                grave.next = (!grave.members.is_empty()).then(|| now + GRAVE_TICK);
+                GRAVE_DUE.store(true, Ordering::Relaxed);
             }
             POLL_SUB.store(12, Ordering::Relaxed);
         }
@@ -321,10 +443,11 @@ impl IfaceSet {
         ready
     }
 
-    fn poll_time(&mut self, socketset: &mut SocketSet<'static>) -> Option<Duration> {
+    fn poll_time(&mut self, socketset: &mut SocketSet<'static>, grave: &Grave) -> Option<Duration> {
         let mut min_delay = None;
         for iface in &mut self.ifaces {
-            if let Some(delay) = iface.poll_delay(Instant::now(), socketset) {
+            let grave_delay = grave.next.map(|t| t - Instant::now().min(t));
+            for delay in [iface.poll_delay(Instant::now(), socketset), grave_delay].into_iter().flatten() {
                 min_delay = Some(min_delay.map_or(delay, |min: Duration| min.min(delay)));
             }
         }
@@ -721,6 +844,43 @@ pub(crate) fn sample_rings() {
     }
 }
 
+/// Longest an exiting process waits for its closed TCP streams to drain.
+const EXIT_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Gives closed TCP streams a bounded chance to deliver what they still hold before the process
+/// exits. The stack lives in this process, so unlike a kernel stack nothing sends queued data, the
+/// FIN, or retransmissions once it is gone, and a peer still owed bytes waits forever.
+pub(crate) fn drain_before_exit() {
+    if !ENGINE_BUILT.load(Ordering::Relaxed) {
+        return;
+    }
+    let deadline = std::time::Instant::now() + EXIT_DRAIN;
+    loop {
+        // `try_lock`: a thread wedged holding `core` must not turn exit into a hang.
+        let pending = match ENGINE.core.try_lock() {
+            Ok(mut core) => {
+                let tracked: Vec<SocketHandle> = core
+                    .tracking
+                    .iter()
+                    .filter(|t| matches!(t.2, SockKind::Tcp) && core.live.contains(&t.0))
+                    .map(|t| t.0)
+                    .collect();
+                tracked.into_iter().any(|h| {
+                    let s = core.get_mutable_socket(h);
+                    s.send_queue() > 0
+                        || matches!(s.state(), State::FinWait1 | State::Closing | State::LastAck)
+                })
+            }
+            Err(_) => true,
+        };
+        if !pending || std::time::Instant::now() >= deadline {
+            return;
+        }
+        ENGINE.wake();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 pub(crate) fn pollprobe(site: &str) {
     // Off unless the boot line asked for it (`--diag=net` -> TWZ_DIAG): every site funnels
     // through here, including per-waitpoint "extern" probes that fire on ordinary interactive
@@ -845,7 +1005,11 @@ lazy_static::lazy_static! {
     pub(crate) static ref WAITERS: Arc<Waiters> = Arc::new(Waiters::default());
 }
 
-struct Wait {
+/// A readiness source's words. Whenever `core` is free, each level word equals its key's
+/// readiness: everything that can change a socket's readiness republishes it under the same hold.
+/// So the words can be read without `core`.
+#[derive(Clone)]
+pub(crate) struct Wait {
     read: Arc<AtomicU64>,
     write: Arc<AtomicU64>,
     // Monotonic count of falling edges (ready -> not ready) on each side, never reset. An
@@ -859,16 +1023,43 @@ struct Wait {
 }
 
 impl Wait {
-    // Both level words start "not ready" (0). Claiming readiness before the engine thread has
-    // ever observed this socket would make poll/select/kevent report a bogus immediate
-    // ready; the live smoltcp check (SocketKind::is_ready, OR'd in by every consumer)
-    // covers the window until the first Core::poll pass.
+    // Both level words start "not ready" (0); the socket's first publication sets them.
     pub fn new() -> Self {
         Self {
             read: Arc::new(AtomicU64::new(0)),
             write: Arc::new(AtomicU64::new(0)),
             read_down: Arc::new(AtomicU64::new(0)),
             write_down: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// The level word for `kind`, to sleep on while it reads 0.
+    pub fn point(&self, kind: wait_kind) -> Result<(Arc<AtomicU64>, u64), TwzError> {
+        match kind {
+            x if x == WAIT_READ => Ok((self.read.clone(), 0)),
+            x if x == WAIT_WRITE => Ok((self.write.clone(), 0)),
+            _ => Err(TwzError::INVALID_ARGUMENT),
+        }
+    }
+
+    /// The falling-edge counter for `kind`, plus its current value. Sleeping on it with that
+    /// value blocks until the next ready -> not-ready transition; retaining the value and
+    /// comparing later tells you whether one has happened since.
+    pub fn down_point(&self, kind: wait_kind) -> Result<(Arc<AtomicU64>, u64), TwzError> {
+        let arc = match kind {
+            x if x == WAIT_READ => self.read_down.clone(),
+            x if x == WAIT_WRITE => self.write_down.clone(),
+            _ => return Err(TwzError::INVALID_ARGUMENT),
+        };
+        let val = arc.load(Ordering::SeqCst);
+        Ok((arc, val))
+    }
+
+    pub fn level(&self, kind: wait_kind) -> bool {
+        match kind {
+            x if x == WAIT_READ => self.read.load(Ordering::SeqCst) != 0,
+            x if x == WAIT_WRITE => self.write.load(Ordering::SeqCst) != 0,
+            _ => false,
         }
     }
 }
@@ -909,46 +1100,29 @@ impl Waiters {
         self.groups.lock().unwrap().free.push(id);
     }
 
-    // Returns an owning clone of the wait word rather than just a raw pointer into it. The
-    // underlying allocation is in practice permanently stable once created (see
-    // init_waiter's comment), but callers that can retain the clone (kqueue/poll/select)
-    // should still do so -- it costs nothing and keeps this API's contract independent of
-    // that implementation detail.
-    pub fn waitpoint(
-        &self,
-        key: WaitKey,
-        kind: wait_kind,
-    ) -> Result<(Arc<AtomicU64>, u64), TwzError> {
-        let mut map = self.map.lock().unwrap();
-        let entry = map.entry(key).or_insert_with(|| Wait::new());
-        let arc = match kind {
-            x if x == WAIT_READ => entry.read.clone(),
-            x if x == WAIT_WRITE => entry.write.clone(),
-            _ => return Err(TwzError::INVALID_ARGUMENT),
-        };
-        Ok((arc, 0))
-    }
-
-    /// The falling-edge counter for `kind`, plus its current value. Sleeping on it with that
-    /// value blocks until the next ready -> not-ready transition; retaining the value and
-    /// comparing later tells you whether one has happened since.
-    pub fn down_waitpoint(
-        &self,
-        key: WaitKey,
-        kind: wait_kind,
-    ) -> Result<(Arc<AtomicU64>, u64), TwzError> {
-        let mut map = self.map.lock().unwrap();
-        let entry = map.entry(key).or_insert_with(|| Wait::new());
-        let arc = match kind {
-            x if x == WAIT_READ => entry.read_down.clone(),
-            x if x == WAIT_WRITE => entry.write_down.clone(),
-            _ => return Err(TwzError::INVALID_ARGUMENT),
-        };
-        let val = arc.load(Ordering::SeqCst);
-        Ok((arc, val))
+    /// The words for `key`, for a socket to keep for its lifetime. They are never freed (see
+    /// init_waiter), and a key is not reused while its socket lives.
+    pub fn words(&self, key: WaitKey) -> Wait {
+        self.map
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_insert_with(Wait::new)
+            .clone()
     }
 
     fn mark_waiter(&self, key: WaitKey, read: bool, write: bool) {
+        self.mark_waiter_into(key, read, write, None)
+    }
+
+    /// `mark_waiter`, with the wakes pushed to `defer` instead of made, if given.
+    fn mark_waiter_into(
+        &self,
+        key: WaitKey,
+        read: bool,
+        write: bool,
+        defer: Option<&mut Vec<Arc<AtomicU64>>>,
+    ) {
         // Accounting for the one path that can silently publish nothing: a key absent from the map
         // updates no word and sends no wake, and every downstream counter would look identical to
         // "the socket was simply not ready". MARK_READ_LEVEL is the rising-edge design's blind
@@ -1001,17 +1175,22 @@ impl Waiters {
             // Stack-allocated: this runs once per waiter per poll cycle, and the common case
             // pushes nothing at all, so a Vec here was a heap allocation per socket per poll for
             // a list that can never exceed four entries.
+            let edges = [
+                (rwake, &wait.read),
+                (wwake, &wait.write),
+                (rfell, &wait.read_down),
+                (wfell, &wait.write_down),
+            ];
+            if let Some(out) = defer {
+                out.extend(edges.iter().filter(|e| e.0).map(|e| e.1.clone()));
+                return;
+            }
             let mut wakes = [ThreadSync::new_wake(ThreadSyncWake::new(
                 ThreadSyncReference::Virtual(&*wait.read),
                 usize::MAX,
             )); 4];
             let mut n = 0;
-            for (fired, word) in [
-                (rwake, &wait.read),
-                (wwake, &wait.write),
-                (rfell, &wait.read_down),
-                (wfell, &wait.write_down),
-            ] {
+            for (fired, word) in edges {
                 if fired {
                     wakes[n] = ThreadSync::new_wake(ThreadSyncWake::new(
                         ThreadSyncReference::Virtual(&**word),
@@ -1057,10 +1236,8 @@ impl Engine {
         nic.insert_iface(iface);
 
         let core = Arc::new(Mutex::new(Core::new(vec![nic])));
-        let waiter = Arc::new(Condvar::new());
         let notify = Arc::new(AtomicU64::new(0));
         let _inner = core.clone();
-        let _waiter = waiter.clone();
         let _notify = notify.clone();
 
         // Okay, here is our background polling thread. It polls the network interface with the
@@ -1072,11 +1249,12 @@ impl Engine {
             .name("net-engine".into())
             .spawn(move || {
                 let inner = _inner;
-                let waiter = _waiter;
                 let notify = _notify;
 
                 fn check_tracking() {
-                    if TRACKING_LEN.load(Ordering::Relaxed) == 0 {
+                    if TRACKING_LEN.load(Ordering::Relaxed) == 0
+                        && !GRAVE_DUE.load(Ordering::Relaxed)
+                    {
                         return;
                     }
                     // Collected under the lock, returned after it: return_port takes the port
@@ -1102,6 +1280,15 @@ impl Engine {
                                         core.get_mutable_udp_socket(item.0).send_queue() == 0
                                     }
                                 };
+                            if !is_closed
+                                && matches!(item.2, SockKind::Tcp)
+                                && core.get_mutable_socket(item.0).state() == State::TimeWait
+                                && core.bury(item.0, item.1)
+                            {
+                                core.tracking.remove(idx);
+                                TRACKING_LEN.fetch_sub(1, Ordering::Relaxed);
+                                continue;
+                            }
                             if is_closed {
                                 if !gone {
                                     core.release_socket(item.0);
@@ -1118,6 +1305,7 @@ impl Engine {
                                 idx += 1;
                             }
                         }
+                        ports.extend(core.reap_grave());
                     }
                     // Bracket the secgate rather than inferring its state from elsewhere:
                     // `return_port` calls into net-srv, so a poll thread
@@ -1159,62 +1347,59 @@ impl Engine {
                     POLL_SUB.store(1, Ordering::Relaxed);
                     POLL_PHASE.store(2, Ordering::Relaxed);
                     let __t_held = std::time::Instant::now();
-                    let time = {
-                        let mut inner = inner.lock().unwrap();
-                        POLL_PHASE.store(3, Ordering::Relaxed);
-                        inner.poll(&*waiter);
-                        POLL_SUB.store(20, Ordering::Relaxed);
-                        let time = inner.poll_time();
-                        POLL_SUB.store(21, Ordering::Relaxed);
+                    let mut core = inner.lock().unwrap();
+                    POLL_PHASE.store(3, Ordering::Relaxed);
+                    core.poll();
+                    POLL_SUB.store(20, Ordering::Relaxed);
+                    let time = core.poll_time();
+                    POLL_SUB.store(21, Ordering::Relaxed);
 
-                        // We may need to poll immediately!
-                        //
-                        // **Bounded -- as hardening for a latent hazard, NOT as a fix for any
-                        // observed wedge.** This `continue` was unconditional, which makes the loop
-                        // a hard spin if smoltcp ever keeps naming a
-                        // sub-100us deadline: no sleep, no yield, `core`
-                        // re-taken every pass, starving every other socket operation in
-                        // the compartment. It also skips `POLL_ITERS`, so such a spin would be
-                        // invisible to the loop's own counters.
-                        //
-                        // I hypothesised that this caused the net-throughput wedge and added
-                        // `POLL_SPIN_BREAKS` to test it. **It read 0 across 3459 samples in a
-                        // 12-round sweep: the bound has never once engaged,
-                        // so the loop does not spin in practice and this is
-                        // not the cause of anything.** Do not credit it for a
-                        // wedge-rate change; the measured improvement belongs to the bounded reap
-                        // in sysbench's `EchoPeer::shutdown` and the
-                        // peer-liveness check in the bench body. If the
-                        // counter is ever seen non-zero, that is new information.
-                        //
-                        // Falling through costs one bounded sleep -- `timeout` below is
-                        // `time.min(50ms)`, i.e. <100us here -- so the fast path keeps its speed
-                        // (one syscall per MAX_IMMEDIATE_REPOLLS polls) and a livelock becomes a
-                        // yield instead of a hang.
-                        if time.is_some_and(|time| time.total_micros() < 100) {
-                            POLL_SUB.store(22, Ordering::Relaxed);
-                            inner.poll(&*waiter);
-                            POLL_SUB.store(23, Ordering::Relaxed);
-                            immediate_repolls += 1;
-                            if immediate_repolls < MAX_IMMEDIATE_REPOLLS {
-                                core_held_note(0, __t_held.elapsed());
-                                continue;
-                            }
-                            immediate_repolls = 0;
-                            POLL_SPIN_BREAKS.fetch_add(1, Ordering::Relaxed);
-                        } else {
-                            POLL_SUB.store(24, Ordering::Relaxed);
-                            immediate_repolls = 0;
+                    // We may need to poll immediately!
+                    //
+                    // **Bounded -- as hardening for a latent hazard, NOT as a fix for any
+                    // observed wedge.** This `continue` was unconditional, which makes the loop
+                    // a hard spin if smoltcp ever keeps naming a
+                    // sub-100us deadline: no sleep, no yield, `core`
+                    // re-taken every pass, starving every other socket operation in
+                    // the compartment. It also skips `POLL_ITERS`, so such a spin would be
+                    // invisible to the loop's own counters.
+                    //
+                    // I hypothesised that this caused the net-throughput wedge and added
+                    // `POLL_SPIN_BREAKS` to test it. **It read 0 across 3459 samples in a
+                    // 12-round sweep: the bound has never once engaged,
+                    // so the loop does not spin in practice and this is
+                    // not the cause of anything.** Do not credit it for a
+                    // wedge-rate change; the measured improvement belongs to the bounded reap
+                    // in sysbench's `EchoPeer::shutdown` and the
+                    // peer-liveness check in the bench body. If the
+                    // counter is ever seen non-zero, that is new information.
+                    //
+                    // Falling through costs one bounded sleep -- `timeout` below is
+                    // `time.min(50ms)`, i.e. <100us here -- so the fast path keeps its speed
+                    // (one syscall per MAX_IMMEDIATE_REPOLLS polls) and a livelock becomes a
+                    // yield instead of a hang.
+                    if time.is_some_and(|time| time.total_micros() < 100) {
+                        POLL_SUB.store(22, Ordering::Relaxed);
+                        core.poll();
+                        POLL_SUB.store(23, Ordering::Relaxed);
+                        immediate_repolls += 1;
+                        if immediate_repolls < MAX_IMMEDIATE_REPOLLS {
+                            let deferred = core.take_deferred();
+                            drop(core);
+                            core_held_note(0, __t_held.elapsed());
+                            deferred.run();
+                            continue;
                         }
-                        POLL_SUB.store(25, Ordering::Relaxed);
-                        time
-                    };
-                    core_held_note(0, __t_held.elapsed());
-                    check_tracking();
+                        immediate_repolls = 0;
+                        POLL_SPIN_BREAKS.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        POLL_SUB.store(24, Ordering::Relaxed);
+                        immediate_repolls = 0;
+                    }
+                    POLL_SUB.store(25, Ordering::Relaxed);
 
                     POLL_PHASE.store(4, Ordering::Relaxed);
                     let __t_held2 = std::time::Instant::now();
-                    let core = inner.lock().unwrap();
                     // Time-spaced, not event-spaced: a stalled listener produces no events, which
                     // is exactly when its state matters.
                     if POLL_ITERS.load(Ordering::Relaxed) % 64 == 0 {
@@ -1257,8 +1442,12 @@ impl Engine {
                         TX_BELL.store(tbell, Ordering::Relaxed);
                         TX_TAIL.store(ttail, Ordering::Relaxed);
                     }
-                    drop(core);
                     core_held_note(1, __t_held2.elapsed());
+                    let deferred = core.take_deferred();
+                    drop(core);
+                    core_held_note(0, __t_held.elapsed());
+                    deferred.run();
+                    check_tracking();
                     let n = notify.swap(0, Ordering::SeqCst);
                     POLL_ITERS.fetch_add(1, Ordering::Relaxed);
                     if !any_ready && n == 0 {
@@ -1337,7 +1526,6 @@ impl Engine {
 
         Self {
             core,
-            waiter,
             notify,
             _polling_thread: thread.unwrap(),
             nc_handle,
@@ -1390,13 +1578,16 @@ impl Engine {
     //
     // With a `timeout`, a blocking call gives up with the closure's WouldBlock once that long has
     // passed without f succeeding.
+    //
+    // A blocked call sleeps until `on` could have changed; see `Blocked`.
     pub fn blocking<R>(
         &self,
+        on: Blocked,
         non_block: bool,
         timeout: Option<std::time::Duration>,
         f: impl FnMut(&mut Core) -> std::io::Result<R>,
     ) -> std::io::Result<R> {
-        self.blocking_inner(non_block, false, timeout, f)
+        self.blocking_inner(on, non_block, false, timeout, f)
     }
 
     /// `blocking`, for operations that queue egress.
@@ -1420,15 +1611,17 @@ impl Engine {
     /// succeeded, so the wake is conditioned on egress actually having been queued.
     pub fn blocking_egress<R>(
         &self,
+        on: Blocked,
         non_block: bool,
         timeout: Option<std::time::Duration>,
         f: impl FnMut(&mut Core) -> std::io::Result<R>,
     ) -> std::io::Result<R> {
-        self.blocking_inner(non_block, true, timeout, f)
+        self.blocking_inner(on, non_block, true, timeout, f)
     }
 
     fn blocking_inner<R>(
         &self,
+        on: Blocked,
         non_block: bool,
         egress: bool,
         timeout: Option<std::time::Duration>,
@@ -1453,7 +1646,8 @@ impl Engine {
         }
         let deadline = timeout.map(|t| std::time::Instant::now() + t);
         // Immediately poll, since we wait to have as up-to-date state as possible.
-        core.poll(&self.waiter);
+        core.poll();
+        let mut deferred = core.take_deferred();
         // **Not for non-blocking callers, and not while holding `core`.**
         //
         // The fast path above drops the guard before `wake()` and explains why: it is a syscall,
@@ -1475,47 +1669,58 @@ impl Engine {
         // first. Removing it makes a stall recoverable rather than terminal.
         if !non_block {
             drop(core);
+            std::mem::take(&mut deferred).run();
             self.wake();
             core = self.core.lock().unwrap();
         }
-        loop {
+        let mut sleeper: Option<Arc<Sleeper>> = None;
+        let res = loop {
             match f(&mut *core) {
-                Ok(r) => {
-                    // We have done work, so again, notify the polling thread -- but only after
-                    // dropping the guard. `wake()` is a syscall, and the fast path above already
-                    // establishes the rule: holding `core` across it serialises every other
-                    // socket operation, the poll thread this is trying to wake included.
-                    drop(core);
-                    self.wake();
-                    return Ok(r);
-                }
+                Ok(r) => break Ok(r),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     if non_block {
                         ENGINE_NB_SLOW.fetch_add(1, Ordering::Relaxed);
-                        return Err(e);
+                        break Err(e);
                     }
-                    // Deliberately *under* the guard, unlike the arms above. `f` just reported
-                    // not-ready and `waiter.wait` atomically releases `core` as it blocks, so the
-                    // guard is what closes the window between the two: dropping it to make the
-                    // wake syscall outside the lock would let the poll thread run, notify, and
-                    // find no waiter -- a lost wakeup, and a hang rather than a slow path.
-                    self.wake();
+                    // Registered under the same guard as the failed check, and `wait` releases it
+                    // atomically, so any `Core::poll` that makes `on` ready finds this sleeper.
+                    let s = sleeper.get_or_insert_with(|| {
+                        let s = Arc::new(Sleeper {
+                            on,
+                            cv: Condvar::new(),
+                            notified: AtomicBool::new(false),
+                        });
+                        core.sleepers.push(s.clone());
+                        s
+                    });
+                    s.notified.store(false, Ordering::Relaxed);
                     core = match deadline {
-                        None => self.waiter.wait(core).unwrap(),
+                        None => s.cv.wait(core).unwrap(),
                         Some(deadline) => {
                             let left =
                                 deadline.saturating_duration_since(std::time::Instant::now());
                             if left.is_zero() {
-                                return Err(e);
+                                break Err(e);
                             }
-                            self.waiter.wait_timeout(core, left).unwrap().0
+                            s.cv.wait_timeout(core, left).unwrap().0
                         }
                     };
                     ENGINE_WAKES.fetch_add(1, Ordering::Relaxed);
                 }
-                Err(e) => return Err(e),
+                Err(e) => break Err(e),
             }
+        };
+        if let Some(s) = sleeper {
+            let i = core.sleepers.iter().position(|c| Arc::ptr_eq(c, &s));
+            core.sleepers.swap_remove(i.unwrap());
         }
+        drop(core);
+        deferred.run();
+        if res.is_ok() {
+            // `wake()` is a syscall: not under `core`.
+            self.wake();
+        }
+        res
     }
 
     /// Queue a dropped socket for release. `owns_port` says whether `port` goes back to net-srv
@@ -1546,11 +1751,18 @@ impl Core {
             tracking: Vec::new(),
             polls: 0,
             agg_scratch: HashMap::new(),
+            sleepers: Vec::new(),
             groups: HashMap::new(),
             listeners: HashMap::new(),
             group_last_state: std::cell::RefCell::new(HashMap::new()),
             live: HashSet::new(),
+            grave: Grave::new(),
+            deferred: Deferred::default(),
         }
+    }
+
+    fn take_deferred(&mut self) -> Deferred {
+        std::mem::take(&mut self.deferred)
     }
 
     pub fn add_dns_socket(&mut self, sock: DnsSocket<'static>) -> SocketHandle {
@@ -1563,6 +1775,7 @@ impl Core {
         let handle = self.socketset.add(sock);
         self.live.insert(handle);
         WAITERS.init_waiter(WaitKey::Sock(handle));
+        self.refresh_waiter(handle);
         handle
     }
 
@@ -1570,6 +1783,7 @@ impl Core {
         let handle = self.socketset.add(sock);
         self.live.insert(handle);
         WAITERS.init_waiter(WaitKey::Sock(handle));
+        self.refresh_waiter(handle);
         handle
     }
 
@@ -1697,6 +1911,54 @@ impl Core {
         self.socketset.get_mut(handle)
     }
 
+    /// Move a tracked stream in TIME-WAIT to the grave, keeping its port until it closes.
+    fn bury(&mut self, handle: SocketHandle, port: u16) -> bool {
+        let sock = self.get_mutable_socket(handle);
+        let (Some(local), Some(remote)) = (sock.local_endpoint(), sock.remote_endpoint()) else {
+            return false;
+        };
+        if self.groups.contains_key(&handle) {
+            return false;
+        }
+        self.live.remove(&handle);
+        let sock = self.socketset.remove(handle);
+        WAITERS.mark_waiter(WaitKey::Sock(handle), true, true);
+        self.wake_sleepers();
+        let gh = self.grave.set.add(sock);
+        self.grave.by_ends.insert((local, remote), gh);
+        self.grave.members.push((gh, port, (local, remote)));
+        self.grave.next.get_or_insert(Instant::now() + GRAVE_TICK);
+        true
+    }
+
+    /// Drop grave members that have closed; returns their ports.
+    fn reap_grave(&mut self) -> Vec<u16> {
+        if !GRAVE_DUE.swap(false, Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let mut ports: Vec<u16> = std::mem::take(&mut self.grave.evicted)
+            .into_iter()
+            .filter(|&p| p != 0)
+            .collect();
+        let Grave { set, by_ends, members, .. } = &mut self.grave;
+        members.retain(|&(h, port, ends)| {
+            if set.get::<Socket>(h).state() != State::Closed {
+                return true;
+            }
+            set.remove(h);
+            by_ends.remove(&ends);
+            if port != 0 {
+                ports.push(port);
+            }
+            false
+        });
+        let empty = members.is_empty();
+        if empty {
+            self.grave.next = None;
+        }
+        ports
+    }
+
     pub fn release_socket(&mut self, handle: SocketHandle) {
         if twizzler_net::diag_enabled("net") {
             twizzler_abi::klog_println!(
@@ -1714,6 +1976,44 @@ impl Core {
             // Closing must wake both a blocked reader and a blocked writer, so mark both sides
             // ready: mark_waiter only wakes a side it transitions to ready.
             None => WAITERS.mark_waiter(WaitKey::Sock(handle), true, true),
+        }
+        self.wake_sleepers();
+    }
+
+    /// Wake each blocked call that would now return. Call after any change to socket state that
+    /// does not come from `poll`.
+    pub fn wake_sleepers(&self) {
+        for s in &self.sleepers {
+            if !s.notified.load(Ordering::Relaxed) && self.unblocked(s.on) {
+                s.notified.store(true, Ordering::Relaxed);
+                s.cv.notify_one();
+            }
+        }
+    }
+
+    fn unblocked(&self, on: Blocked) -> bool {
+        use smoltcp::socket::Socket as S;
+        let sock = |h| {
+            self.live
+                .contains(&h)
+                .then(|| self.socketset.get::<S<'static>>(h))
+        };
+        match on {
+            Blocked::Accept(port) => !self.listeners.contains_key(&port) || self.accept_ready(port),
+            Blocked::Read(h) => match sock(h) {
+                Some(S::Tcp(s)) => stream_socket_ready(s, false),
+                Some(S::Udp(s)) => udp_socket_ready(s, false),
+                _ => true,
+            },
+            Blocked::Write(h) => match sock(h) {
+                Some(S::Tcp(s)) => s.can_send() || !s.may_send(),
+                Some(S::Udp(s)) => s.can_send() || !s.is_open(),
+                _ => true,
+            },
+            Blocked::Connect(h) => match sock(h) {
+                Some(S::Tcp(s)) => s.may_send() || s.may_recv() || !s.is_active(),
+                _ => true,
+            },
         }
     }
 
@@ -1874,7 +2174,8 @@ impl Core {
         WAITERS.mark_waiter(key, read, write);
     }
 
-    fn poll(&mut self, waiter: &Condvar) -> bool {
+    /// The wakes this owes are left in `deferred`; take them and make them after unlocking.
+    fn poll(&mut self) -> bool {
         ENGINE_POLLS.fetch_add(1, Ordering::Relaxed);
         self.polls += 1;
         POLL_SUB.store(10, Ordering::Relaxed);
@@ -1884,36 +2185,52 @@ impl Core {
             listeners,
             groups,
             live,
+            deferred,
+            grave,
             ..
         } = self;
         for ifaceset in &mut self.ifaceset {
-            res |= ifaceset.poll(socketset, &mut |frame, socketset| {
+            res |= ifaceset.poll(socketset, grave, &mut |frame, socketset| {
                 admit_syn(frame, socketset, listeners, groups, live)
             });
+            deferred
+                .rings
+                .extend(ifaceset.device.take_owed_rings().into_iter().flatten());
         }
         self.reap_pending();
         POLL_SUB.store(15, Ordering::Relaxed);
+        // Aggregate before publishing: several listening sockets share one WaitKey, and marking
+        // them one at a time would let a not-ready sibling clear a ready one's word (and count
+        // a bogus falling edge while doing it).
+        //
+        // Every pass, not only when `res`: a TCP timer can close a socket inside `poll_egress`
+        // without anything being sent, which smoltcp does not report.
+        POLL_SUB.store(16, Ordering::Relaxed);
+        let mut agg = std::mem::take(&mut self.agg_scratch);
+        agg.clear();
+        for (handle, sock) in self.socketset.iter() {
+            let (read, write) = self.socket_readiness(handle, sock);
+            let entry = agg.entry(self.wait_key(handle)).or_insert((false, false));
+            entry.0 |= read;
+            entry.1 |= write;
+        }
+        POLL_SUB.store(17, Ordering::Relaxed);
+        for (key, (read, write)) in agg.drain() {
+            WAITERS.mark_waiter_into(key, read, write, Some(&mut self.deferred.words));
+        }
+        self.agg_scratch = agg;
+        POLL_SUB.store(18, Ordering::Relaxed);
         if res {
-            // Aggregate before publishing: several listening sockets share one WaitKey, and marking
-            // them one at a time would let a not-ready sibling clear a ready one's word (and count
-            // a bogus falling edge while doing it).
-            POLL_SUB.store(16, Ordering::Relaxed);
-            let mut agg = std::mem::take(&mut self.agg_scratch);
-            agg.clear();
-            for (handle, sock) in self.socketset.iter() {
-                let (read, write) = self.socket_readiness(handle, sock);
-                let entry = agg.entry(self.wait_key(handle)).or_insert((false, false));
-                entry.0 |= read;
-                entry.1 |= write;
+            let woken: Vec<Arc<Sleeper>> = self
+                .sleepers
+                .iter()
+                .filter(|s| !s.notified.load(Ordering::Relaxed) && self.unblocked(s.on))
+                .cloned()
+                .collect();
+            for s in &woken {
+                s.notified.store(true, Ordering::Relaxed);
             }
-            POLL_SUB.store(17, Ordering::Relaxed);
-            for (key, (read, write)) in agg.drain() {
-                WAITERS.mark_waiter(key, read, write);
-            }
-            self.agg_scratch = agg;
-            POLL_SUB.store(18, Ordering::Relaxed);
-            // Notify the CV so that other waiting threads can retry their blocking operations.
-            waiter.notify_all();
+            self.deferred.sleepers.extend(woken);
             POLL_SUB.store(19, Ordering::Relaxed);
         }
         // NOTE: notifying *unconditionally* here livelocks, and briefly did.
@@ -1921,7 +2238,7 @@ impl Core {
         // The bug being fixed was real: `res` is smoltcp's `SocketStateChanged`, which cannot see
         // `check_completions()` reclaiming tx packets, so a sender blocked for want of a slot
         // slept through the event it was waiting for. But notifying on every poll instead closes a
-        // cycle -- `blocking_inner`'s WouldBlock arm calls `wake()` before it waits, so the woken
+        // cycle -- `blocking_inner`'s WouldBlock arm called `wake()` before it waited, so the woken
         // sender's failed retry wakes the poll thread, which polls, which notifies, forever.
         // Progress is reported through `IfaceSet::poll` (see `Pair::progress`) instead, so the
         // notify stays conditional and only fires when something a waiter cares about happened.
@@ -1931,7 +2248,7 @@ impl Core {
     fn poll_time(&mut self) -> Option<Duration> {
         let mut min_time = None;
         for ifaceset in &mut self.ifaceset {
-            if let Some(time) = ifaceset.poll_time(&mut self.socketset) {
+            if let Some(time) = ifaceset.poll_time(&mut self.socketset, &self.grave) {
                 min_time = Some(min_time.map_or(time, |t: Duration| t.min(time)));
             }
         }
@@ -1992,7 +2309,7 @@ fn get_twznet_device_and_interface() -> (Interface, NetClient) {
 
     let addr = match pinned {
         Some(addr) => {
-            tracing::info!("using static address {} from TWZ_NET_ADDR", addr);
+            tracing::debug!("using static address {} from TWZ_NET_ADDR", addr);
             addr
         }
         None => device.info.addr,
@@ -2024,7 +2341,7 @@ fn get_twznet_device_and_interface() -> (Interface, NetClient) {
     let _ = *ENGINE_T0;
     pollprobe("init");
 
-    tracing::info!(
+    tracing::debug!(
         "setting up interface with addr {} and prefix {}",
         addr,
         device.info.addr_prefix_len

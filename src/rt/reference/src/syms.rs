@@ -1384,14 +1384,13 @@ pub unsafe extern "Rust" fn __getrandom_custom(dest: *mut u8, len: usize) -> u32
 
 // additional definitions for C.
 //
-// `malloc`/`free` warn-stubs used to live here too. They returned NULL / did nothing, and which
-// definition an importer bound -- these or libc's real ones -- was decided by relocation order
-// plus the per-compartment RelocCache (first resolver wins), i.e. by accident. libtwz_rt itself
-// DT_NEEDs libc.so, so libc's strong definitions are present in every compartment and are now the
-// only ones. The remaining shims below (`getenv`, `fwrite`, `fprintf`) still collide with libc
-// and still win-or-lose by that same accident; each needs a deliberate keep-or-delete call
-// (getenv answers from the runtime env map, not mlibc's environ; fwrite/fprintf ignore their
-// FILE* and write to fd 1 unbuffered).
+// `malloc`/`free` and `fwrite`/`fprintf` stubs used to live here too. Which definition an importer
+// bound -- these or libc's real ones -- was decided by relocation order plus the per-compartment
+// RelocCache (first resolver wins), i.e. by accident; the fprintf stub ignored its FILE* and sent
+// stderr text to fd 1. libtwz_rt itself DT_NEEDs libc.so, so libc's definitions are present in
+// every compartment and are now the only ones. `getenv` below still collides with libc the same
+// way and needs a deliberate keep-or-delete call (it answers from the runtime env map, not
+// mlibc's environ).
 #[linkage = "weak"]
 #[no_mangle]
 pub unsafe extern "C-unwind" fn getenv(name: *const core::ffi::c_char) -> *const core::ffi::c_char {
@@ -1411,37 +1410,6 @@ pub unsafe extern "C-unwind" fn dl_iterate_phdr(
     data: *mut core::ffi::c_void,
 ) -> i32 {
     twz_rt_iter_phdr(cb, data)
-}
-
-#[linkage = "weak"]
-#[no_mangle]
-pub unsafe extern "C-unwind" fn fwrite(
-    ptr: *const core::ffi::c_void,
-    len: usize,
-    nitems: usize,
-    file: *const core::ffi::c_void,
-) -> usize {
-    twz_rt_fd_pwrite(1, ptr, len * nitems, core::ptr::null_mut());
-    len * nitems
-}
-
-#[linkage = "weak"]
-#[unsafe(no_mangle)]
-pub unsafe extern "C-unwind" fn fprintf(
-    file: *const core::ffi::c_void,
-    fmt: *const core::ffi::c_char,
-    args: ...
-) -> i32 {
-    use printf_compat::{format, output};
-    let mut s = String::new();
-    let bytes_written = format(fmt.cast(), args, output::fmt_write(&mut s));
-    twz_rt_fd_pwrite(
-        1,
-        s.as_bytes().as_ptr().cast(),
-        s.as_bytes().len(),
-        core::ptr::null_mut(),
-    );
-    bytes_written
 }
 
 #[no_mangle]

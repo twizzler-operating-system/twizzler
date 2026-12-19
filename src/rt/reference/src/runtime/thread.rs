@@ -63,6 +63,9 @@ impl ReferenceRuntime {
         if futex.load(core::sync::atomic::Ordering::Relaxed) != expected {
             return 0;
         }
+        if timeout.is_some_and(|t| t.is_zero()) {
+            return TwzError::TIMED_OUT.raw();
+        }
 
         let r = sys_thread_sync(
             &mut [ThreadSync::new_sleep(ThreadSyncSleep::new(
@@ -128,6 +131,9 @@ impl ReferenceRuntime {
     }
 
     pub fn sleep(&self, duration: std::time::Duration) {
+        if duration.is_zero() {
+            return;
+        }
         let _ = sys_thread_sync(&mut [], Some(duration));
     }
 

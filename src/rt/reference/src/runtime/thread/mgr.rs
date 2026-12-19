@@ -16,7 +16,7 @@ use twizzler_abi::{
     thread::{ExecutionState, ThreadRepr},
 };
 use twizzler_rt_abi::{
-    error::{ArgumentError, ObjectError, TwzError},
+    error::{ArgumentError, ObjectError, ResourceError, TwzError},
     object::MapFlags,
     thread::ThreadSpawnArgs,
     Result,
@@ -546,6 +546,11 @@ impl ReferenceRuntime {
             }
             p
         } as usize;
+        // A thread spawned on a null stack faults instead of the caller seeing the error.
+        if stack_raw == 0 {
+            free_tls_region(tls_alloc_base, tls_layout);
+            return Err(ResourceError::OutOfMemory.into());
+        }
 
         // Record the thread before it can run, so it cannot observe itself running with no
         // management data -- but publish the entry rather than holding the lock across the spawn

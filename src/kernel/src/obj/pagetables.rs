@@ -1308,12 +1308,13 @@ impl ObjectPageTable {
             dirty_list.frames.push(frame);
             frame.inc_refcount();
 
-            if let Some(pos) = dirty_list
+            // The walk is in address order, so only the last run can be extended.
+            if let Some(last) = dirty_list
                 .pages
-                .iter()
-                .position(|item| can_append(mi, item))
+                .last_mut()
+                .filter(|item| can_append(mi, item))
             {
-                dirty_list.pages[pos].2 += mi.len() / PageNumber::PAGE_SIZE;
+                last.2 += mi.len() / PageNumber::PAGE_SIZE;
             } else {
                 dirty_list.pages.push((
                     PageNumber::from_address(mi.vaddr()),

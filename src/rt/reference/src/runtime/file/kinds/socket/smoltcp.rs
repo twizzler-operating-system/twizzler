@@ -21,14 +21,14 @@ use smoltcp::{
     wire::{IpAddress, IpEndpoint},
 };
 use twizzler_rt_abi::{
-    bindings::{wait_kind, SOCKET_FLAGS_NODELAY},
+    bindings::{wait_kind, SOCKET_FLAGS_NODELAY, WAIT_READ},
     fd::SocketAddress,
     io::IoFlags,
 };
 
 use super::engine::ENGINE;
 use crate::runtime::file::kinds::socket::engine::{
-    stream_socket_ready, udp_socket_ready, SockKind, WaitKey, WAITERS,
+    stream_socket_ready, udp_socket_ready, Blocked, SockKind, Wait, WaitKey, WAITERS,
 };
 
 pub type SocketBuffer<'a> = RingBuffer<'a, u8>;
@@ -47,8 +47,8 @@ pub(super) const TX_BUF_SIZE: usize = 65536;
 pub struct SmolTcpListener {
     local_addr: SocketAddr,
     port: u16,
-    // Readiness identity: the OR over the connections waiting to be accepted.
-    group: u64,
+    // Readiness: the OR over the connections waiting to be accepted.
+    words: Wait,
 }
 
 impl Drop for SmolTcpListener {
@@ -75,14 +75,6 @@ impl SmolTcpListener {
 
     pub fn set_flags(&self, _flags: u32) {}
 
-    pub fn can_read(&self) -> bool {
-        ENGINE.core.lock().unwrap().accept_ready(self.port)
-    }
-
-    pub fn can_write(&self) -> bool {
-        false
-    }
-
     pub fn addr(&self, peer: bool) -> SocketAddress {
         if peer {
             SocketAddress::default()
@@ -93,18 +85,17 @@ impl SmolTcpListener {
         }
     }
 
-    pub fn waitpoint(&self, kind: wait_kind) -> Result<(Arc<AtomicU64>, u64), TwzError> {
+    /// The waitpoint for `kind`, and whether `kind` is ready now.
+    pub fn waitpoint(&self, kind: wait_kind) -> Result<(Arc<AtomicU64>, u64, bool), TwzError> {
         // Liveness is reported from here because the waiting thread is the one still running
         // when the engine's own thread is not.
         super::engine::report_engine_liveness();
-        // See SmolTcpStream::waitpoint.
-        ENGINE.core.lock().unwrap().refresh_group(self.group);
-        WAITERS.waitpoint(WaitKey::Group(self.group), kind)
+        let (word, value) = self.words.point(kind)?;
+        Ok((word, value, self.words.level(kind)))
     }
 
     pub fn down_waitpoint(&self, kind: wait_kind) -> Result<(Arc<AtomicU64>, u64), TwzError> {
-        ENGINE.core.lock().unwrap().refresh_group(self.group);
-        WAITERS.down_waitpoint(WaitKey::Group(self.group), kind)
+        self.words.down_point(kind)
     }
 
     /// Listen on the first of `addrs` whose port can be had.
@@ -138,7 +129,7 @@ impl SmolTcpListener {
                 return Ok(SmolTcpListener {
                     local_addr: addr,
                     port,
-                    group,
+                    words: WAITERS.words(WaitKey::Group(group)),
                 });
             }
             WAITERS.free_group(group);
@@ -156,7 +147,8 @@ impl SmolTcpListener {
         timeout: Option<Duration>,
     ) -> Result<(SmolTcpStream, SocketAddr), Error> {
         tracing::debug!("accept: {}", self.local_addr);
-        ENGINE.blocking(flags.contains(IoFlags::NONBLOCKING), timeout, |core| {
+        let on = Blocked::Accept(self.port);
+        ENGINE.blocking(on, flags.contains(IoFlags::NONBLOCKING), timeout, |core| {
             let (socket_handle, remote) = core
                 .accept(self.port)
                 .ok_or(Error::from(ErrorKind::WouldBlock))?;
@@ -166,6 +158,7 @@ impl SmolTcpListener {
                     port: self.port,
                     is_ephemeral_port: false,
                     rx_shutdown: AtomicBool::new(false),
+                    words: WAITERS.words(WaitKey::Sock(socket_handle)),
                 }),
             };
             Ok((stream, remote))
@@ -178,6 +171,7 @@ struct TcpStreamInner {
     port: u16,
     is_ephemeral_port: bool,
     rx_shutdown: AtomicBool,
+    words: Wait,
 }
 
 pub struct SmolTcpStream {
@@ -230,28 +224,19 @@ impl SmolTcpStream {
         addr.map(|a| a.into()).unwrap_or_default()
     }
 
-    pub fn waitpoint(&self, kind: wait_kind) -> Result<(Arc<AtomicU64>, u64), TwzError> {
-        // Publish current readiness before handing out a waitpoint. Callers compare the word
-        // against the live check (SocketKind::is_ready) and expect them to agree; a word left
-        // stale by a poll pass that hasn't run yet makes an edge-triggered waiter conclude the
-        // wrong thing about which edge it is waiting for.
-        ENGINE
-            .core
-            .lock()
-            .unwrap()
-            .refresh_waiter(self.inner.socket_handle);
-        WAITERS.waitpoint(WaitKey::Sock(self.inner.socket_handle), kind)
+    /// The waitpoint for `kind`, and whether `kind` is ready now.
+    ///
+    /// `rx_shutdown` is per fd, so the word leaves it out. A stream fd is never in SYN-SENT or
+    /// SYN-RECEIVED, where `stream_socket_ready` would ignore it.
+    pub fn waitpoint(&self, kind: wait_kind) -> Result<(Arc<AtomicU64>, u64, bool), TwzError> {
+        let (word, value) = self.inner.words.point(kind)?;
+        let ready = self.inner.words.level(kind)
+            || (kind == WAIT_READ && self.inner.rx_shutdown.load(Ordering::SeqCst));
+        Ok((word, value, ready))
     }
 
     pub fn down_waitpoint(&self, kind: wait_kind) -> Result<(Arc<AtomicU64>, u64), TwzError> {
-        // Refresh first for the same reason as waitpoint: a drain that hasn't been published yet
-        // has not bumped the falling-edge counter, and the caller would miss it.
-        ENGINE
-            .core
-            .lock()
-            .unwrap()
-            .refresh_waiter(self.inner.socket_handle);
-        WAITERS.down_waitpoint(WaitKey::Sock(self.inner.socket_handle), kind)
+        self.inner.words.down_point(kind)
     }
     /// With `IoFlags::WAITALL` a blocking read returns only once `buf` is full, at EOF, or on an
     /// error (which is swallowed if some bytes were already taken). `IoFlags::PEEK` leaves the
@@ -266,7 +251,8 @@ impl SmolTcpStream {
         let peek = flags.contains(IoFlags::PEEK);
         let wait_all = flags.contains(IoFlags::WAITALL) && !peek && !non_block;
         let mut done = 0;
-        let res = ENGINE.blocking(non_block, timeout, |core| {
+        let on = Blocked::Read(self.inner.socket_handle);
+        let res = ENGINE.blocking(on, non_block, timeout, |core| {
             let socket = core.get_mutable_socket(self.inner.socket_handle);
             if socket.can_recv() {
                 if peek {
@@ -307,7 +293,8 @@ impl SmolTcpStream {
         timeout: Option<Duration>,
     ) -> Result<usize, Error> {
         let engine = &ENGINE;
-        engine.blocking_egress(flags.contains(IoFlags::NONBLOCKING), timeout, |core| {
+        let on = Blocked::Write(self.inner.socket_handle);
+        engine.blocking_egress(on, flags.contains(IoFlags::NONBLOCKING), timeout, |core| {
             let socket = core.get_mutable_socket(self.inner.socket_handle);
             if socket.can_send() {
                 let n = socket.send_slice(buf).unwrap();
@@ -332,18 +319,6 @@ impl SmolTcpStream {
 }
 
 impl SmolTcpStream {
-    pub fn can_read(&self) -> bool {
-        let mut core = ENGINE.core.lock().unwrap();
-        let socket = core.get_mutable_socket(self.inner.socket_handle);
-        stream_socket_ready(socket, self.inner.rx_shutdown.load(Ordering::SeqCst))
-    }
-
-    pub fn can_write(&self) -> bool {
-        let mut core = ENGINE.core.lock().unwrap();
-        let socket = core.get_mutable_socket(self.inner.socket_handle);
-        socket.can_send()
-    }
-
     /// Where a connection to `addr` is sent. A loopback address means whichever local process
     /// holds the port, at that process's own address; this stack cannot connect to itself.
     fn loopback_target(addr: SocketAddr) -> Result<SocketAddr, Error> {
@@ -420,12 +395,13 @@ impl SmolTcpStream {
                 port,
                 rx_shutdown: AtomicBool::new(false),
                 is_ephemeral_port: true,
+                words: WAITERS.words(WaitKey::Sock(handle)),
             }),
         };
 
         let non_block = flags.contains(IoFlags::NONBLOCKING);
         ENGINE
-            .blocking(non_block, timeout, |core| {
+            .blocking(Blocked::Connect(handle), non_block, timeout, |core| {
                 let socket = core.get_mutable_socket(handle);
                 if socket.may_send() || socket.may_recv() {
                     Ok(())
@@ -468,10 +444,13 @@ impl SmolTcpStream {
         match how {
             Shutdown::Read => {
                 self.inner.rx_shutdown.store(true, Ordering::SeqCst);
+                core.wake_sleepers();
                 return Ok(());
             }
             Shutdown::Write => {
                 socket.close();
+                core.refresh_waiter(self.inner.socket_handle);
+                core.wake_sleepers();
                 drop(core);
                 super::engine::wake_after_close();
                 return Ok(());
@@ -479,6 +458,8 @@ impl SmolTcpStream {
             Shutdown::Both => {
                 socket.close();
                 self.inner.rx_shutdown.store(true, Ordering::SeqCst);
+                core.refresh_waiter(self.inner.socket_handle);
+                core.wake_sleepers();
                 drop(core);
                 super::engine::wake_after_close();
                 return Ok(());
@@ -507,6 +488,7 @@ impl Drop for TcpStreamInner {
             let before = sock.state();
             sock.close();
             let after = sock.state();
+            core.refresh_waiter(self.socket_handle);
             (
                 lp.map(|e| e.port).unwrap_or(0),
                 rep.map(|e| e.addr.into())
@@ -537,6 +519,7 @@ struct UdpSocketInner {
     socket_handle: SocketHandle,
     port: u16,
     rx_shutdown: AtomicBool,
+    words: Wait,
     connect_addr: Mutex<Option<IpEndpoint>>,
 }
 
@@ -575,36 +558,17 @@ impl UdpSocket {
         addr.unwrap_or_default()
     }
 
-    pub fn waitpoint(&self, kind: wait_kind) -> Result<(Arc<AtomicU64>, u64), TwzError> {
+    /// The waitpoint for `kind`, and whether `kind` is ready now.
+    pub fn waitpoint(&self, kind: wait_kind) -> Result<(Arc<AtomicU64>, u64, bool), TwzError> {
         // See SmolTcpStream::waitpoint.
-        ENGINE
-            .core
-            .lock()
-            .unwrap()
-            .refresh_waiter(self.inner.socket_handle);
-        WAITERS.waitpoint(WaitKey::Sock(self.inner.socket_handle), kind)
+        let (word, value) = self.inner.words.point(kind)?;
+        let ready = self.inner.words.level(kind)
+            || (kind == WAIT_READ && self.inner.rx_shutdown.load(Ordering::SeqCst));
+        Ok((word, value, ready))
     }
 
     pub fn down_waitpoint(&self, kind: wait_kind) -> Result<(Arc<AtomicU64>, u64), TwzError> {
-        // See SmolTcpStream::down_waitpoint.
-        ENGINE
-            .core
-            .lock()
-            .unwrap()
-            .refresh_waiter(self.inner.socket_handle);
-        WAITERS.down_waitpoint(WaitKey::Sock(self.inner.socket_handle), kind)
-    }
-
-    pub fn can_write(&self) -> bool {
-        let mut core = ENGINE.core.lock().unwrap();
-        let sock = core.get_mutable_udp_socket(self.inner.socket_handle);
-        sock.can_send()
-    }
-
-    pub fn can_read(&self) -> bool {
-        let mut core = ENGINE.core.lock().unwrap();
-        let sock = core.get_mutable_udp_socket(self.inner.socket_handle);
-        udp_socket_ready(sock, self.inner.rx_shutdown.load(Ordering::SeqCst))
+        self.inner.words.down_point(kind)
     }
 
     pub fn read_from(
@@ -614,7 +578,8 @@ impl UdpSocket {
         timeout: Option<Duration>,
     ) -> Result<(usize, Option<UdpMetadata>), Error> {
         let engine = &ENGINE;
-        engine.blocking(flags.contains(IoFlags::NONBLOCKING), timeout, |core| {
+        let on = Blocked::Read(self.inner.socket_handle);
+        engine.blocking(on, flags.contains(IoFlags::NONBLOCKING), timeout, |core| {
             let socket = core.get_mutable_udp_socket(self.inner.socket_handle);
             if socket.can_recv() {
                 // `can_recv()` answers "is a datagram queued", not "does it fit in `buf`" -- and
@@ -716,7 +681,8 @@ impl UdpSocket {
         flags: IoFlags,
         timeout: Option<Duration>,
     ) -> Result<(), Error> {
-        ENGINE.blocking_egress(flags.contains(IoFlags::NONBLOCKING), timeout, |core| {
+        let on = Blocked::Write(self.inner.socket_handle);
+        ENGINE.blocking_egress(on, flags.contains(IoFlags::NONBLOCKING), timeout, |core| {
             let socket = core.get_mutable_udp_socket(self.inner.socket_handle);
             if socket.can_send() {
                 // See the ASYMMETRY note in `read_from`: this is the send-side half of it.
@@ -809,6 +775,7 @@ impl UdpSocket {
                 socket_handle,
                 port,
                 rx_shutdown: AtomicBool::new(false),
+                words: WAITERS.words(WaitKey::Sock(socket_handle)),
                 connect_addr: Mutex::new(None),
             }),
         })
@@ -861,6 +828,7 @@ impl UdpSocket {
                 socket_handle,
                 port,
                 rx_shutdown: AtomicBool::new(false),
+                words: WAITERS.words(WaitKey::Sock(socket_handle)),
                 connect_addr: Mutex::new(None),
             }),
         })
@@ -879,10 +847,13 @@ impl UdpSocket {
         match how {
             Shutdown::Read => {
                 self.inner.rx_shutdown.store(true, Ordering::SeqCst);
+                core.wake_sleepers();
                 return Ok(());
             }
             Shutdown::Write => {
                 socket.close();
+                core.refresh_waiter(self.inner.socket_handle);
+                core.wake_sleepers();
                 drop(core);
                 super::engine::wake_after_close();
                 return Ok(());
@@ -890,6 +861,8 @@ impl UdpSocket {
             Shutdown::Both => {
                 socket.close();
                 self.inner.rx_shutdown.store(true, Ordering::SeqCst);
+                core.refresh_waiter(self.inner.socket_handle);
+                core.wake_sleepers();
                 drop(core);
                 super::engine::wake_after_close();
                 return Ok(());
@@ -926,7 +899,7 @@ pub fn dns(query: &str) -> Result<Vec<SocketAddr>, Error> {
     let handle = core.add_dns_socket(socket);
     drop(core);
 
-    let res = ENGINE.blocking(false, None, |core| {
+    let res = ENGINE.blocking(Blocked::Read(handle), false, None, |core| {
         let socket = core.get_mutable_dns_socket(handle);
         let res = socket.get_query_result(qh);
         match res {

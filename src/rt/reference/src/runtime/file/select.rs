@@ -181,7 +181,8 @@ impl<'a> SelectState<'a> {
         }
         tracing::debug!("SelectState::wait: initial ready={}", ready,);
 
-        if ready > 0 {
+        // A zero timeout is a readiness check: the kernel would block and wake on the timer.
+        if ready > 0 || self.timeout.is_some_and(|t| t.is_zero()) {
             return Ok(ready);
         }
 

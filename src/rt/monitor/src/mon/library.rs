@@ -109,19 +109,24 @@ impl Monitor {
         name_len: usize,
         id: Option<ObjID>,
     ) -> Result<(Descriptor, usize), TwzError> {
-        let (_, ref mut comps, ref mut dynlink, ref mut handles, _) =
-            *crate::lockdiag::watched_lock_all(&self.locks, super::reentrant_key()?);
-        let rc = comps.get(caller)?;
-        let per_thread = rc.get_per_thread(thread);
+        let (per_thread, comp_id) = {
+            let (_, ref comps, _, _, _) =
+                *crate::lockdiag::watched_read_all(&self.locks, super::reentrant_key()?);
+            let rc = comps.get(caller)?;
+            (rc.get_per_thread(thread), rc.compartment_id)
+        };
         let name_bytes = per_thread.lock().unwrap().read_bytes(name_len);
         let name = std::str::from_utf8(&name_bytes)
             .map_err(|_| ArgumentError::InvalidArgument)?
             .to_string();
-        let comp_id = rc.compartment_id;
 
+        // Only `dynlink` is held while loading: the load and relocation page in from disk, and a
+        // pager thread growing its heap needs `comp_mgr`.
+        let mut dynlink = crate::lockdiag::watched_write(self.dynlink, super::reentrant_key()?);
         // If already loaded in this compartment, return a handle to it.
-        let (lib_id, loads) = if let Some(id) = dynlink.lookup_library(comp_id, &name) {
-            (id, None)
+        let (lib_id, loads, tls_changed) = if let Some(id) = dynlink.lookup_library(comp_id, &name)
+        {
+            (id, None, false)
         } else {
             let prev_tls_gen = dynlink
                 .get_compartment(comp_id)
@@ -150,11 +155,6 @@ impl Monitor {
                     TwzError::NOT_FOUND
                 })?;
             tracing::debug!("loaded library '{}'", name);
-            // This compartment's gate addresses and library count were cached on the assumption
-            // that its dynlink state is fixed. This is the one path that adds a library to a
-            // *live* compartment, so it is the one place that assumption breaks. (A compartment
-            // built by `RunCompLoader` starts with an empty cache, and a torn-down one drops it.)
-            rc.invalidate_dynlink_cache();
             let root_id = loads.first().ok_or(GenericError::Internal)?.lib;
             // These are runtime loads into a live compartment: mark them so relocation refuses
             // initial-exec TLS relocations targeting them (already-running threads lack their
@@ -168,21 +168,13 @@ impl Monitor {
             dynlink
                 .relocate_all(root_id)
                 .map_err(|_| GenericError::Internal)?;
-            // A loaded DSO with a PT_TLS segment advanced the compartment's TLS generation.
-            // Republish the template so threads created from here on get the new modules;
-            // already-running threads catch up in twz-rt's __tls_get_addr slow path.
             let new_tls_gen = dynlink
                 .get_compartment(comp_id)
                 .map_err(|_| GenericError::Internal)?
                 .tls_generation();
-            if new_tls_gen != prev_tls_gen {
-                comps
-                    .get_mut(caller)?
-                    .build_tls_template(dynlink)
-                    .ok_or(TwzError::from(ResourceError::OutOfResources))?;
-            }
-            (root_id, Some(loads))
+            (root_id, Some(loads), new_tls_gen != prev_tls_gen)
         };
+        let loaded = loads.is_some();
 
         let ctors = if loads.is_none() {
             vec![]
@@ -191,6 +183,26 @@ impl Monitor {
                 .build_ctors_list(lib_id, Some(comp_id), loads)
                 .map_err(|_| TwzError::INVALID_ARGUMENT)?
         };
+        drop(dynlink);
+
+        let (_, ref mut comps, ref mut dynlink, ref mut handles, _) =
+            *crate::lockdiag::watched_lock_all(&self.locks, super::reentrant_key()?);
+        if loaded {
+            // This compartment's gate addresses and library count were cached on the assumption
+            // that its dynlink state is fixed. This is the one path that adds a library to a
+            // *live* compartment, so it is the one place that assumption breaks. (A compartment
+            // built by `RunCompLoader` starts with an empty cache, and a torn-down one drops it.)
+            comps.get(caller)?.invalidate_dynlink_cache();
+        }
+        if tls_changed {
+            // A loaded DSO with a PT_TLS segment advanced the compartment's TLS generation.
+            // Republish the template so threads created from here on get the new modules;
+            // already-running threads catch up in twz-rt's __tls_get_addr slow path.
+            comps
+                .get_mut(caller)?
+                .build_tls_template(dynlink)
+                .ok_or(TwzError::from(ResourceError::OutOfResources))?;
+        }
 
         let bytes = unsafe {
             core::slice::from_raw_parts(

@@ -39,7 +39,6 @@ secgate = { workspace = true }
 stable-vec = { workspace = true }
 lru = { workspace = true }
 paste = "1"
-printf-compat = { workspace = true }
 naming-core = { workspace = true }
 pager-dynamic = { workspace = true }
 ferroc = { workspace = true, features = ["global", "libc"] }

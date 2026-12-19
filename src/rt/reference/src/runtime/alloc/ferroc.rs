@@ -103,6 +103,12 @@ unsafe fn decommit_range(ptr: *mut u8, len: usize) {
 const OBJ_BASE_SKIP: usize = ferroc::config::SLAB_SIZE;
 const OBJ_BASE_USABLE: usize = MAX_SIZE - 2 * ferroc::config::SLAB_SIZE;
 
+/// Every slot is MAX_SIZE-aligned, so arena data chunks would all start at the same address modulo
+/// MAX_SIZE. Arrays that agree in address bits 12-27 and are accessed together run much slower on
+/// some CPUs (AMD Zen 3), so place each data chunk where the previous one ended, modulo 256 MiB.
+const OBJ_BASE_SPAN: usize = 1 << 28;
+static OBJ_BASE_CURSOR: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 /// One object per base chunk handed to ferroc, tracked out-of-band so `id_from_ptr` (decommit /
 /// zero_range) can name it and `deallocate` can free it. Fixed capacity + a plain array so the
 /// base path never allocates — a `Vec` growth here would re-enter ferroc, hence its own base.
@@ -252,7 +258,18 @@ unsafe impl ferroc::base::BaseAlloc for TwzFerrocBase {
             // this thread); such grows fall through to talc rather than gate again and deadlock.
             if let Some(_gate) = gate_enter() {
                 if let Some((slot, id)) = super::talc::create_and_map() {
-                    let base = slot * MAX_SIZE + OBJ_BASE_SKIP;
+                    // Headers are small and not worth spreading.
+                    let mut off = 0;
+                    if layout.size() >= ferroc::config::SLAB_SIZE {
+                        let step = layout.size().next_multiple_of(ferroc::config::SLAB_SIZE);
+                        off = OBJ_BASE_CURSOR
+                            .fetch_add(step, core::sync::atomic::Ordering::Relaxed)
+                            % OBJ_BASE_SPAN;
+                        if off + layout.size() > OBJ_BASE_USABLE {
+                            off = 0;
+                        }
+                    }
+                    let base = slot * MAX_SIZE + OBJ_BASE_SKIP + off;
                     let mut t = OBJ_BASE.lock().unwrap_or_else(|e| e.into_inner());
                     if t.len < OBJ_BASE_CAP {
                         let n = t.len;
@@ -310,12 +327,6 @@ unsafe impl ferroc::base::BaseAlloc for TwzFerrocBase {
         // Object-backed chunk: unmap frees it whole (created delete-on-last-unmap), so there is no
         // range to hand back and no talc span to write metadata into.
         if let Some(id) = obj_base_take(ptr as usize / MAX_SIZE) {
-            twizzler_abi::klog_println!(
-                "OBJBASE-FREE slot {:x} ptr {:p} size {:x}",
-                ptr as usize / MAX_SIZE,
-                ptr,
-                layout.size(),
-            );
             super::talc::release_object(id);
             return;
         }

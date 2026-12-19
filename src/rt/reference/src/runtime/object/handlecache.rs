@@ -10,10 +10,10 @@ use twizzler_abi::{
 };
 use twizzler_rt_abi::{
     bindings::{object_handle, release_flags, RELEASE_NO_CACHE},
-    object::MapFlags,
+    object::{MapFlags, ObjectHandle},
 };
 
-use super::free_runtime_info;
+use super::{fotcache::fast_clear, free_runtime_info};
 use crate::runtime::object::{ObjectMapKey, RuntimeHandleInfo};
 
 type Mapping = super::ObjectMapKey;
@@ -57,6 +57,9 @@ pub struct HandleCache {
     /// monitor itself: the gate has to happen with the manager mutex dropped, and only the manager
     /// can mark the key in-flight first so a concurrent map of it waits rather than racing.
     pending_unmaps: Vec<Mapping>,
+    /// Handles taken out of FOT caches this cache freed or cleared, for the manager to drop once
+    /// its mutex is released.
+    drops: Vec<ObjectHandle>,
 }
 
 // Safety: this is needed because of the raw pointers in object_handle, but that's okay here
@@ -72,7 +75,15 @@ impl HandleCache {
             next_seq: 0,
             slotmap: BTreeMap::new(),
             pending_unmaps: Vec::new(),
+            drops: Vec::new(),
         }
+    }
+
+    /// Empty a handle's FOT cache into `drops`, after withdrawing its lock-free copy.
+    fn clear_fot(&mut self, item: &object_handle) {
+        fast_clear((item.start as usize) / MAX_SIZE);
+        let rhi = unsafe { &*item.runtime_info.cast::<RuntimeHandleInfo>() };
+        self.drops.extend(rhi.fot_cache.take());
     }
 
     /// This compartment's published-handle table, if the config pointer is already resolved.
@@ -98,6 +109,7 @@ impl HandleCache {
     /// double-unmap `cancel_pending_unmap` exists to prevent.
     fn forget_reclaimed(&mut self, item: &object_handle) {
         let slot = (item.start as usize) / MAX_SIZE;
+        self.clear_fot(item);
         free_runtime_info(item.runtime_info.cast());
         self.slotmap.remove(&slot);
     }
@@ -127,9 +139,7 @@ impl HandleCache {
                 self.do_remove(&handle);
                 return None;
             }
-            (unsafe { &*handle.runtime_info.cast::<RuntimeHandleInfo>() })
-                .fot_cache
-                .clear();
+            self.clear_fot(&handle);
             // Not `insert`: that also writes the slot index, and `release` leaves a queued entry's
             // row in place -- only `do_remove` clears it -- so the row is already correct and
             // re-inserting it is a descent that finds the key it is looking for. And the handle is
@@ -141,6 +151,16 @@ impl HandleCache {
         }
         trace!("activate {:?}", map);
         self.active.get_mut(&map).map(|item| *item)
+    }
+
+    /// The handle mapped at `ptr`'s slot, active or queued, without activating it.
+    pub fn peek_from_ptr(&self, ptr: *const u8) -> Option<object_handle> {
+        let map = self.slotmap.get(&((ptr as usize) / MAX_SIZE))?;
+        if let Some(handle) = self.active.get(map) {
+            return Some(*handle);
+        }
+        let seq = self.queued_at.get(map)?;
+        self.queued.get(seq).map(|entry| entry.1)
     }
 
     /// Activate, using a slot as key.
@@ -168,6 +188,7 @@ impl HandleCache {
     fn do_remove(&mut self, item: &object_handle) {
         let slot = (item.start as usize) / MAX_SIZE;
         let map = Mapping::from_raw_handle(item);
+        self.clear_fot(item);
         free_runtime_info(item.runtime_info.cast());
         self.slotmap.remove(&slot);
         self.pending_unmaps.push(map);
@@ -185,6 +206,11 @@ impl HandleCache {
     /// Take the unmaps queued by any operation since the last drain.
     pub fn take_pending_unmaps(&mut self) -> Vec<Mapping> {
         core::mem::take(&mut self.pending_unmaps)
+    }
+
+    /// Take the handles to drop once the manager mutex is released.
+    pub fn take_drops(&mut self) -> Vec<ObjectHandle> {
+        core::mem::take(&mut self.drops)
     }
 
     /// Put back unmaps the manager could not claim, for a later drain.

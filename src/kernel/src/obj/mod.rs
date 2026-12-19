@@ -641,7 +641,7 @@ impl Object {
         self.sleep_slots[stripe_index(offset)].call_once(|| {
             Box::new(SleepStripe {
                 sleepers: AtomicUsize::new(0),
-                info: Mutex::new(SleepInfo::new(self.id)),
+                info: Mutex::new_barging(SleepInfo::new(self.id)),
             })
         })
     }

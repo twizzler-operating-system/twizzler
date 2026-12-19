@@ -367,7 +367,7 @@ impl Mapper {
                 dst_cursor,
                 start_level
             );
-            root.setup_cow_range(
+            if let Err(e) = root.setup_cow_range(
                 dest.root_mut(),
                 &mut src_cursor,
                 &mut dst_cursor,
@@ -375,8 +375,13 @@ impl Mapper {
                 consist,
                 start_level - 1,
                 fa,
-            )?;
+            ) {
+                dest.take_pages(consist);
+                return Err(e);
+            }
         }
+        // The source only changes protections, so every leaf added here is the destination's.
+        dest.take_pages(consist);
         consist.flush_cache();
         Ok(())
     }
@@ -409,8 +414,14 @@ impl Mapper {
                 cursor,
                 start_level
             );
-            root.setup_zero_range(consist, &mut cursor, start_level, fa, &mut swap_dry, anon)?;
+            if let Err(e) =
+                root.setup_zero_range(consist, &mut cursor, start_level, fa, &mut swap_dry, anon)
+            {
+                self.take_pages(consist);
+                return Err(e);
+            }
         }
+        self.take_pages(consist);
         consist.flush_cache();
         Ok(())
     }

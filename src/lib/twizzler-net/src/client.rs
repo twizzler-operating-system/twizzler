@@ -1,4 +1,7 @@
-use std::{cell::RefCell, net::IpAddr};
+use std::{
+    cell::{Cell, RefCell},
+    net::IpAddr,
+};
 
 use monitor_api::CompartmentHandle;
 use secgate::{
@@ -12,7 +15,7 @@ use smoltcp::{
 use twizzler::object::{MapFlags, ObjID, Object, RawObject};
 use twizzler_abi::syscall::ThreadSyncSleep;
 use twizzler_io::packet::PacketObject;
-use twizzler_queue::{Queue, QueueBase};
+use twizzler_queue::{Queue, QueueBase, Ring};
 
 use crate::{
     endpoint::Pair, ClientMsg, ClientMsgKind, ClientRet, PacketNum, PacketSet, ServerMsg,
@@ -60,6 +63,9 @@ pub struct NetClient {
     /// `ENGINE.core`. **Anything that submits or completes on this pair from outside that lock
     /// breaks this flag**, not just its performance.
     comp_deferred: bool,
+    /// Wakes owed to the server for the tx submission and rx completion rings, made by
+    /// `take_owed_rings`'s caller once it has left the core lock.
+    owed: Cell<[Option<Ring>; 2]>,
     pub info: NetClientOpenInfo,
 }
 
@@ -124,7 +130,8 @@ impl NetClient {
                 return Some(idx);
             }
             if let Some(pending_id) = self.pending_id.take() {
-                if self.rx.try_complete(pending_id, ClientRet {}) {
+                if let Some(owed) = self.rx.try_complete_deferred(pending_id, ClientRet {}) {
+                    self.owe(1, owed);
                     self.comp_deferred = false;
                 } else {
                     self.comp_deferred = true;
@@ -228,6 +235,7 @@ impl secgate::util::Handle for NetClient {
             pending_rx: PacketSet::new(),
             pending_tx: RefCell::new(([INVALID_PACKET; MAX_PACKETS_SET], 0)),
             comp_deferred: false,
+            owed: Cell::new([None; 2]),
             info,
         })
     }
@@ -301,9 +309,23 @@ impl NetClient {
         // stalls every socket in this compartment until something outside releases it.
         // `try_send_packets` returns the slots to the pool on failure, so a drop is a drop and
         // not also a leak.
-        if self.tx.try_send_packets(packets, msg).is_err() {
-            crate::note_pollq(&crate::POLLQ_TX_DROPPED, "client tx dropped");
+        match self.tx.try_send_packets_deferred(packets, msg) {
+            Ok((_, owed)) => self.owe(0, owed),
+            Err(_) => crate::note_pollq(&crate::POLLQ_TX_DROPPED, "client tx dropped"),
         }
+    }
+
+    fn owe(&self, idx: usize, ring: Option<Ring>) {
+        if ring.is_some() {
+            let mut owed = self.owed.get();
+            owed[idx] = ring;
+            self.owed.set(owed);
+        }
+    }
+
+    /// The server wakes deferred since the last call. Each must be rung.
+    pub fn take_owed_rings(&self) -> [Option<Ring>; 2] {
+        self.owed.replace([None; 2])
     }
 }
 

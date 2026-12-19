@@ -43,6 +43,15 @@ pub fn init(tls: VirtAddr) {
         x86::msr::wrmsr(x86::msr::IA32_EFER, efer | 1);
     };
 
+    // MP is not optional: with it clear, AMD Zen 3 under KVM decodes every instruction instead of
+    // using its op cache.
+    unsafe {
+        use x86::controlregs::Cr0;
+        x86::controlregs::cr0_write(
+            x86::controlregs::cr0() | Cr0::CR0_MONITOR_COPROCESSOR | Cr0::CR0_NUMERIC_ERROR,
+        );
+    }
+
     unsafe {
         let mut misc = x86::msr::rdmsr(x86::msr::IA32_MISC_ENABLE);
         misc |= 1 << 18;

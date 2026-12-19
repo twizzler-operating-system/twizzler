@@ -9708,7 +9708,6 @@ dependencies = [
  "naming-core",
  "pager-dynamic",
  "paste",
- "printf-compat",
  "secgate",
  "smoltcp",
  "stable-vec",

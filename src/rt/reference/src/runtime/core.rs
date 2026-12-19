@@ -103,12 +103,14 @@ impl ReferenceRuntime {
             let id = crate::runtime::thread::with_current_thread(|ct| ct.id());
             if id == 1 {
                 OUR_RUNTIME.close_fds();
+                crate::runtime::file::kinds::socket::engine::drain_before_exit();
             } else if !self.state().contains(RuntimeState::IS_MONITOR) {
                 // A non-main thread reaching here is a process-exit request (`exit(3)`,
                 // `process::exit`); finished threads retire through `thread_exit`.
                 // The fds are closed here because nothing else will: the other threads are killed,
                 // and a pipe end left open keeps its reader from ever seeing EOF.
                 OUR_RUNTIME.close_fds();
+                crate::runtime::file::kinds::socket::engine::drain_before_exit();
                 let _ = monitor_api::monitor_rt_comp_ctrl(
                     monitor_api::MonitorCompControlCmd::Exit(code),
                 );

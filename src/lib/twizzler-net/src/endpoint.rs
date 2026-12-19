@@ -9,7 +9,7 @@ use std::{
 
 use twizzler_abi::syscall::ThreadSyncSleep;
 use twizzler_io::packet::PacketObject;
-use twizzler_queue::{Queue, ReceiveFlags, SubmissionFlags};
+use twizzler_queue::{Queue, ReceiveFlags, Ring, SubmissionFlags};
 
 use crate::{PacketNum, PacketSet};
 
@@ -145,6 +145,19 @@ impl<S: Copy, C: Copy> Pair<S, C> {
         packets: &[PacketNum],
         f: impl FnOnce(PacketSet) -> S,
     ) -> std::io::Result<usize> {
+        let (count, owed) = self.try_send_packets_deferred(packets, f)?;
+        if let Some(owed) = owed {
+            owed.ring();
+        }
+        Ok(count)
+    }
+
+    /// As `try_send_packets`, but a wake owed to the consumer is returned rather than made.
+    pub fn try_send_packets_deferred(
+        &self,
+        packets: &[PacketNum],
+        f: impl FnOnce(PacketSet) -> S,
+    ) -> std::io::Result<(usize, Option<Ring>)> {
         let (set, count) = PacketSet::from_slice(packets);
         let mut inner = self.inner.lock().unwrap();
         let id = inner.next_id();
@@ -153,7 +166,7 @@ impl<S: Copy, C: Copy> Pair<S, C> {
         let msg = f(set);
         let r = self
             .queue
-            .submit(id, msg, SubmissionFlags::NON_BLOCK)
+            .submit_deferred(id, msg, SubmissionFlags::NON_BLOCK)
             .map_err(|_| ErrorKind::WouldBlock);
         if r.is_err() {
             let mut inner = self.inner.lock().unwrap();
@@ -161,9 +174,8 @@ impl<S: Copy, C: Copy> Pair<S, C> {
                 self.release_packets(set);
             }
             inner.release_id(id);
-            r?;
         }
-        Ok(count)
+        Ok((count, r?))
     }
 
     fn release_packets(&self, set: PacketSet) {
@@ -199,8 +211,21 @@ impl<S: Copy, C: Copy> Pair<S, C> {
     /// mutex held, so a full ring stalled every socket in the compartment rather than one message
     /// -- and, being a `Mutex` wait, it could only be released from outside.
     pub fn try_complete(&self, id: u32, msg: C) -> bool {
+        match self.try_complete_deferred(id, msg) {
+            Some(owed) => {
+                if let Some(owed) = owed {
+                    owed.ring();
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// As `try_complete`, but a wake owed to the consumer is returned rather than made.
+    pub fn try_complete_deferred(&self, id: u32, msg: C) -> Option<Option<Ring>> {
         self.queue
-            .complete(id, msg, SubmissionFlags::NON_BLOCK)
-            .is_ok()
+            .complete_deferred(id, msg, SubmissionFlags::NON_BLOCK)
+            .ok()
     }
 }

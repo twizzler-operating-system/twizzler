@@ -135,6 +135,48 @@ impl NetServer {
             crate::note_pollq(&crate::POLLQ_TX_DROPPED, "server rx dropped");
         }
     }
+
+    /// Index in `pending_client_tx` of the next frame the client sent, taking the next message
+    /// from the client once the current set is used up.
+    fn next_client_tx(&mut self) -> Option<usize> {
+        loop {
+            if let Some(idx) = self
+                .pending_client_tx
+                .0
+                .iter()
+                .position(|x| *x != INVALID_PACKET)
+            {
+                return Some(idx);
+            }
+            if let Some(pending_id) = self.pending_client_id.take() {
+                if self.client_tx.try_complete(pending_id, ServerRet {}) {
+                    self.comp_deferred = false;
+                } else {
+                    self.comp_deferred = true;
+                    self.pending_client_id = Some(pending_id);
+                    crate::note_pollq(&crate::POLLQ_COMP_DEFERRED, "server completion deferred");
+                    return None;
+                }
+            }
+            let (id, msg) = self.client_tx.recv_msg()?;
+            self.pending_client_id = Some(id);
+            match msg.kind {
+                ClientMsgKind::Tx(packet_set) => {
+                    self.pending_client_tx = packet_set;
+                }
+            }
+        }
+    }
+
+    /// The next frame the client sent, for a caller that only forwards it. Unlike
+    /// `Device::receive` this takes no reply slot from the client's rx pool, so draining the
+    /// client's tx never waits on the client draining its rx.
+    pub fn receive_frame(&mut self) -> Option<NetServerRxToken<'_>> {
+        let idx = self.next_client_tx()?;
+        let packet = self.pending_client_tx.0[idx];
+        self.pending_client_tx.0[idx] = INVALID_PACKET;
+        Some(NetServerRxToken { ns: self, packet })
+    }
 }
 
 impl smoltcp::phy::Device for NetServer {
@@ -150,56 +192,30 @@ impl smoltcp::phy::Device for NetServer {
 
     fn receive(
         &mut self,
-        timestamp: smoltcp::time::Instant,
+        _timestamp: smoltcp::time::Instant,
     ) -> Option<(Self::RxToken<'_>, Self::TxToken<'_>)> {
-        let idx = self
-            .pending_client_tx
-            .0
-            .iter()
-            .position(|x| *x != INVALID_PACKET);
-        if let Some(idx) = idx {
-            // Allocate the tx packet first: smoltcp hands out rx and tx together, and on pool
-            // exhaustion we must leave the rx entry queued rather than dequeue and drop it.
-            let Some(tx) = self.client_rx.allocate_packet() else {
-                crate::note_pollq(&crate::POLLQ_TX_DROPPED, "server rx: tx pool exhausted");
-                return None;
-            };
-            let next = self.pending_client_tx.0[idx];
-            self.pending_client_tx.0[idx] = INVALID_PACKET;
-            self.client_rx.check_completions();
+        let idx = self.next_client_tx()?;
+        // Allocate the tx packet first: smoltcp hands out rx and tx together, and on pool
+        // exhaustion we must leave the rx entry queued rather than dequeue and drop it.
+        let Some(tx) = self.client_rx.allocate_packet() else {
+            crate::note_pollq(&crate::POLLQ_TX_DROPPED, "server rx: tx pool exhausted");
+            return None;
+        };
+        let next = self.pending_client_tx.0[idx];
+        self.pending_client_tx.0[idx] = INVALID_PACKET;
+        self.client_rx.check_completions();
 
-            return Some((
-                NetServerRxToken {
-                    ns: self,
-                    packet: next,
-                },
-                NetServerTxToken {
-                    ns: self,
-                    packet: tx,
-                    consumed: false,
-                },
-            ));
-        }
-
-        if let Some(pending_id) = self.pending_client_id.take() {
-            if self.client_tx.try_complete(pending_id, ServerRet {}) {
-                self.comp_deferred = false;
-            } else {
-                self.comp_deferred = true;
-                self.pending_client_id = Some(pending_id);
-                crate::note_pollq(&crate::POLLQ_COMP_DEFERRED, "server completion deferred");
-                return None;
-            }
-        }
-
-        let (id, msg) = self.client_tx.recv_msg()?;
-        self.pending_client_id = Some(id);
-        match msg.kind {
-            ClientMsgKind::Tx(packet_set) => {
-                self.pending_client_tx = packet_set;
-            }
-        }
-        self.receive(timestamp)
+        Some((
+            NetServerRxToken {
+                ns: self,
+                packet: next,
+            },
+            NetServerTxToken {
+                ns: self,
+                packet: tx,
+                consumed: false,
+            },
+        ))
     }
 
     fn transmit(&mut self, _timestamp: smoltcp::time::Instant) -> Option<Self::TxToken<'_>> {
